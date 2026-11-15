@@ -93,7 +93,7 @@ class Drive(pufferlib.PufferEnv):
         map_score="return",  # "return", "max_mc", "learnability", or "learnability_hard"
         plr_temperature=None,  # rank β; None uses the CL4AD preset for map_score
         plr_staleness_coef=None,  # staleness ρ; None uses the CL4AD preset for map_score
-        score_aggregate="mean",  # MaxMC per-vehicle collapse: mean, top, or cvar
+        score_aggregate="mean",  # per-vehicle collapse: mean, top, cvar, or lse_beta
         eval_map_log_path=None,  # eval only: save per-map logs (see _dump_map_logs)
         map_id_queue=None,  # optional explicit map ids for eval; C still stops at the agent budget
     ):

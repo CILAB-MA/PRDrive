@@ -53,12 +53,12 @@ SCORE_AGGREGATE="${SCORE_AGGREGATE:-mean}"
 case "${MAP_SCORE}" in
   max_mc)
     SCORE_GROUP="maxmc"
-    PLR_TEMPERATURE="${PLR_TEMPERATURE:-4}"
+    PLR_TEMPERATURE="${PLR_TEMPERATURE:-2}"
     PLR_STALENESS="${PLR_STALENESS:-0.3}"
     ;;
   learnability)
     SCORE_GROUP="learn"
-    PLR_TEMPERATURE="${PLR_TEMPERATURE:-4}"
+    PLR_TEMPERATURE="${PLR_TEMPERATURE:-2}"
     PLR_STALENESS="${PLR_STALENESS:-0.1}"
     ;;
   learnability_hard|learn_hard)

@@ -170,39 +170,42 @@ class LevelSampler:
             self.max_returns[map_id, :n_store] = new_max[:n_store]
             self.max_return_valid[map_id, :n_store] = True
             stored = np.asarray(agent_scores, dtype=np.float64).reshape(-1)[:n_store]
-            if stored.size == 0:
-                reduced = 0.0
-            elif self.score_aggregate == "top":
-                if self.invert_scores:
-                    reduced = float(stored.min())
-                else:
-                    reduced = float(stored.max())
-            elif self.score_aggregate == "mean":
-                reduced = float(stored.mean())
-            elif self.score_aggregate == "cvar":
-                alpha = 0.1
-                k = max(1, int(np.ceil(alpha * stored.size)))
-                ordered = np.sort(stored)
-                # Hard tail: MaxMC high=hard → upper; return low=hard → lower.
-                if self.invert_scores:
-                    reduced = float(ordered[:k].mean())
-                else:
-                    reduced = float(ordered[-k:].mean())
-            elif self.score_aggregate == "lse_beta":
-                beta = beta_scheduler(self.epoch, self.total_epochs)
-                reduced = aggregate_lse_beta(stored, beta)
-            else:
-                raise ValueError(f"Unknown score aggregate: {self.score_aggregate!r}")
-
+            reduced = reduce_agent_scores(
+                stored, self.score_aggregate, self.invert_scores, self.epoch, self.total_epochs
+            )
             self.update(map_id, reduced)
             return float(self.scores[map_id])
-        elif name == "learnability":
-            self.update(map_id, compute_learnability(successes, dones))
-            return float(self.scores[map_id])
-        elif name == "learnability_hard":
-            self.update(map_id, compute_learnability(successes, dones, unsafe=unsafe))
+        elif name in ("learnability", "learnability_hard"):
+            per_agent = compute_learnability(
+                successes, dones, unsafe=unsafe if name == "learnability_hard" else None
+            )
+            reduced = reduce_agent_scores(
+                per_agent, self.score_aggregate, self.invert_scores, self.epoch, self.total_epochs
+            )
+            self.update(map_id, reduced)
             return float(self.scores[map_id])
         raise ValueError(f"Unknown score function: {score_function!r}")
+
+
+def reduce_agent_scores(scores, aggregate, invert_scores, epoch, total_epochs):
+    """Collapse per-vehicle scores. High scores rank first unless invert_scores."""
+    stored = np.asarray(scores, dtype=np.float64).reshape(-1)
+    if stored.size == 0:
+        return 0.0
+    if aggregate == "top":
+        return float(stored.min() if invert_scores else stored.max())
+    if aggregate == "mean":
+        return float(stored.mean())
+    if aggregate == "cvar":
+        alpha = 0.1
+        k = max(1, int(np.ceil(alpha * stored.size)))
+        ordered = np.sort(stored)
+        # Hard tail: high score → upper; inverted return → lower.
+        return float(ordered[:k].mean() if invert_scores else ordered[-k:].mean())
+    if aggregate == "lse_beta":
+        beta = beta_scheduler(epoch, total_epochs)
+        return aggregate_lse_beta(stored, beta)
+    raise ValueError(f"Unknown score aggregate: {aggregate!r}")
 
 def aggregate_lse_beta(scores, beta):
     scores = np.asarray(scores, dtype=np.float64)
@@ -214,15 +217,23 @@ def aggregate_lse_beta(scores, beta):
     x_max = np.max(x)
     return float((x_max + np.log(np.exp(x - x_max).mean())) / beta)
 
-def beta_scheduler(epoch, total_epochs, initial_beta=0.0, final_beta=10.0, scheduling="linear"):
+def beta_scheduler(epoch, total_epochs, initial_beta=1.5, final_beta=50.0, scheduling="exponential"):
+    """Map training progress to the LSE beta.
+
+    exponential is 1 - exp(-5t). It leaves the initial beta quickly and sits
+    near final_beta for the rest of training. linear and cosine still arrive
+    at final_beta only at the last epoch.
+    """
+    total = float(total_epochs) if total_epochs else 1.0
+    t = float(epoch) / total
+    span = float(final_beta) - float(initial_beta)
     if scheduling == "linear":
-        return initial_beta + (final_beta - initial_beta) * (epoch / total_epochs)
-    elif scheduling == "cosine":
-        return initial_beta + (final_beta - initial_beta) * (1.0 - np.cos(np.pi * epoch / total_epochs)) / 2.0
-    elif scheduling == "exponential":
-        return initial_beta + (final_beta - initial_beta) * np.exp(-epoch / total_epochs)
-    else:
-        raise ValueError(f"Unknown scheduling: {scheduling!r}")
+        return float(initial_beta) + span * t
+    if scheduling == "cosine":
+        return float(initial_beta) + span * (1.0 - np.cos(np.pi * t)) / 2.0
+    if scheduling == "exponential":
+        return float(initial_beta) + span * (1.0 - np.exp(-5.0 * t))
+    raise ValueError(f"Unknown scheduling: {scheduling!r}")
 
 def _split_sampler_state(state):
     if isinstance(state, dict):
@@ -323,8 +334,8 @@ def score_replay_weights(
 # CL4AD 10K: β is rank temperature, ρ is staleness coefficient.
 # Appendix E.3: MaxMC 10K uses β=4; 1K/80K use β=2.
 PLR_SCORE_HYPERS = {
-    "max_mc": (4.0, 0.3),
-    "learnability": (4.0, 0.1),
+    "max_mc": (2.0, 0.3),
+    "learnability": (2.0, 0.1),
     "learnability_hard": (2.0, 0.1),
     "return": (2.0, 0.3),
 }
@@ -412,10 +423,10 @@ def compute_max_mc(rewards, values, dones, max_return, gamma=0.99):
 def compute_learnability(successes, dones=None, unsafe=None):
     successes = np.asarray(successes, dtype=np.float64)
     if successes.size == 0:
-        return 0.0
+        return np.zeros(0, dtype=np.float64)
     if dones is None:
         p = float((successes.reshape(-1) > 0).astype(np.float64).mean())
-        return p * (1.0 - p)
+        return np.asarray([p * (1.0 - p)], dtype=np.float64)
 
     dones = np.asarray(dones, dtype=np.float64)
     if successes.ndim == 1:
@@ -456,4 +467,4 @@ def compute_learnability(successes, dones=None, unsafe=None):
     n_episodes += open_tail.astype(np.float64)
     n_episodes = np.maximum(n_episodes, 1.0)
     p = n_success / n_episodes
-    return float(np.mean(p * (1.0 - p)))
+    return p * (1.0 - p)
