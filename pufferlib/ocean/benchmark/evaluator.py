@@ -864,12 +864,33 @@ def structure_scalars(logs, prefix="analyze/structure", plr_state=None):
     return stats, map_categories
 
 
+PLR_HPARAM_KEYS = (
+    "temperature",
+    "staleness_coef",
+    "score_aggregate",
+    "score_transform",
+    "invert_scores",
+)
+
+
+def sampler_hparams(sampler):
+    if sampler is None:
+        return {}
+    return {
+        "temperature": float(sampler.temperature),
+        "staleness_coef": float(sampler.staleness_coef),
+        "score_aggregate": str(sampler.score_aggregate),
+        "score_transform": str(sampler.score_transform),
+        "invert_scores": bool(sampler.invert_scores),
+    }
+
+
 def unpack_plr_state(plr_state):
     """Accept (scores, seen), an outcomes tuple, or a dict."""
     if plr_state is None:
         return None
     if isinstance(plr_state, dict):
-        return {
+        packed = {
             "scores": plr_state.get("scores"),
             "seen": plr_state.get("seen"),
             "fail_ema": plr_state.get("fail_ema"),
@@ -877,6 +898,10 @@ def unpack_plr_state(plr_state):
             "hit_ema": plr_state.get("hit_ema"),
             "outcome_n": plr_state.get("outcome_n"),
         }
+        for key in PLR_HPARAM_KEYS:
+            if key in plr_state and plr_state[key] is not None:
+                packed[key] = plr_state[key]
+        return packed
     scores, seen = plr_state[0], plr_state[1]
     fail = coll = hits = n = None
     if len(plr_state) >= 6:
@@ -1062,6 +1087,12 @@ def save_plr_state(path, plr_state, epoch=None, global_step=None):
         payload["outcome_n"] = np.asarray(packed["outcome_n"], dtype=np.float64)
         if packed.get("hit_ema") is not None:
             payload["hit_ema"] = np.asarray(packed["hit_ema"], dtype=np.float64)
+    if packed.get("temperature") is not None:
+        payload["temperature"] = np.float64(packed["temperature"])
+        payload["staleness_coef"] = np.float64(packed["staleness_coef"])
+        payload["score_aggregate"] = np.asarray(str(packed["score_aggregate"]))
+        payload["score_transform"] = np.asarray(str(packed.get("score_transform", "rank")))
+        payload["invert_scores"] = np.bool_(packed.get("invert_scores", False))
     np.savez_compressed(path, **payload)
     return path
 
@@ -1076,11 +1107,19 @@ def load_plr_state(path):
 
 
 def collect_train_plr_state(vecenv, worker_states=None):
+    hparams = {}
     if worker_states:
+        for state in worker_states.values():
+            if isinstance(state, dict):
+                hparams = {k: state[k] for k in PLR_HPARAM_KEYS if k in state}
+                if hparams:
+                    break
         merged = merge_sampler_states(worker_states.values())
         if merged is None:
             return None
-        return merged if isinstance(merged, dict) else {"scores": merged[0], "seen": merged[1]}
+        out = merged if isinstance(merged, dict) else {"scores": merged[0], "seen": merged[1]}
+        out.update(hparams)
+        return out
     states = []
     envs = getattr(vecenv, "envs", None)
     if envs:
@@ -1092,6 +1131,7 @@ def collect_train_plr_state(vecenv, worker_states=None):
         candidates = []
     for env in candidates:
         state = {"scores": env.level_sampler.scores, "seen": env.level_sampler.seen}
+        state.update(sampler_hparams(env.level_sampler))
         tracker = getattr(env, "fail_tracker", None)
         if tracker is not None:
             state.update(tracker.state_dict())
@@ -1101,7 +1141,9 @@ def collect_train_plr_state(vecenv, worker_states=None):
     merged = merge_sampler_states(states)
     if merged is None:
         return None
-    return merged if isinstance(merged, dict) else {"scores": merged[0], "seen": merged[1]}
+    out = merged if isinstance(merged, dict) else {"scores": merged[0], "seen": merged[1]}
+    out.update(sampler_hparams(candidates[0].level_sampler))
+    return out
 
 
 class Evaluator:

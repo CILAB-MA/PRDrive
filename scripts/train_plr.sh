@@ -12,12 +12,14 @@
 #   MAP_SCORE=learnability ./scripts/train_plr.sh 1 learn_10k
 #   MAP_SCORE=learnability_hard ./scripts/train_plr.sh 1 learn_hard_10k
 #
-# wandb group follows MAP_SCORE: max_mc → maxmc, learnability → learn,
-# learnability_hard → learn_hard.
+# wandb group follows MAP_SCORE plus aggregate / rank β / staleness ρ:
+# max_mc → maxmc, learnability → learn, learnability_hard → learn_hard.
+# Checkpoints go to /data/prdrive/experiments/<name>_<agg>_b<β>_r<ρ>/
+# unless <name> already contains that suffix.
 #
 # Args:
 #   $1  GPU id
-#   $2  experiment name; checkpoints go to /data/prdrive/experiments/<name>/
+#   $2  experiment name prefix
 #
 # Seeds are the three values below. --train.seed resets the vecenv,
 # --vec.seed is the env/map seed passed into Drive (and LevelSampler).
@@ -40,7 +42,6 @@ if [[ -z "${EXP_NAME}" ]]; then
   exit 1
 fi
 
-DATA_DIR="/data/prdrive/experiments/${EXP_NAME}"
 MAP_DIR="${MAP_DIR:-/data/prdrive/binaries/training_80000}"
 EVAL_MAP_DIR="${EVAL_MAP_DIR:-/data/prdrive/binaries/validation}"
 COUNTS="${MAP_DIR}/controllable_counts.npy"
@@ -79,6 +80,16 @@ case "${MAP_SCORE}" in
     ;;
 esac
 
+b=$(printf '%g' "${PLR_TEMPERATURE}")
+r=$(printf '%g' "${PLR_STALENESS}")
+PARAM_SLUG="${SCORE_AGGREGATE}_b${b}_r${r}"
+if [[ "${EXP_NAME}" == *"${PARAM_SLUG}"* ]]; then
+  RUN_NAME="${EXP_NAME}"
+else
+  RUN_NAME="${EXP_NAME}_${PARAM_SLUG}"
+fi
+DATA_DIR="/data/prdrive/experiments/${RUN_NAME}"
+
 if [[ ! -f "${COUNTS}" ]]; then
   echo "missing ${COUNTS}" >&2
   exit 1
@@ -86,8 +97,8 @@ fi
 
 export WANDB_ENTITY="${WANDB_ENTITY:-cilab-ma}"
 WANDB_PROJECT="${WANDB_PROJECT:-scp_drive}"
-WANDB_GROUP="${WANDB_GROUP:-${SCORE_GROUP}}"
-TAG_PREFIX="${TAG_PREFIX:-${SCORE_GROUP}}"
+WANDB_GROUP="${WANDB_GROUP:-${SCORE_GROUP}_${PARAM_SLUG}}"
+TAG_PREFIX="${TAG_PREFIX:-${SCORE_GROUP}_${PARAM_SLUG}}"
 
 # SP eval always rolls 200 training maps (live PLR hard tail). HR needs
 # validation counts; skip HR only when that file is missing.
@@ -99,9 +110,20 @@ fi
 
 echo "========== puffer_drive PLR =========="
 mkdir -p "${DATA_DIR}"
+cat > "${DATA_DIR}/plr_hparams.json" <<EOF
+{
+  "exp_name": "${EXP_NAME}",
+  "run_name": "${RUN_NAME}",
+  "map_score": "${MAP_SCORE}",
+  "score_aggregate": "${SCORE_AGGREGATE}",
+  "plr_temperature": ${PLR_TEMPERATURE},
+  "plr_staleness_coef": ${PLR_STALENESS}
+}
+EOF
 
 echo "  GPU=${GPU_ID}"
 echo "  exp=${EXP_NAME}"
+echo "  run=${RUN_NAME}"
 echo "  data_dir=${DATA_DIR}"
 echo "  map_dir=${MAP_DIR}"
 echo "  strategy=prioritized score=${MAP_SCORE} aggregate=${SCORE_AGGREGATE} β=${PLR_TEMPERATURE} ρ=${PLR_STALENESS}"

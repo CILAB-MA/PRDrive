@@ -259,6 +259,18 @@ def main():
     for ckpt in checkpoints:
         stem = _ckpt_stem(ckpt)
         print(f"\n--- {stem} ---")
+        ckpt_dir = os.path.join(result_dir, stem)
+        jsonl = os.path.join(ckpt_dir, "map_log.jsonl")
+        if os.path.isfile(jsonl):
+            print(f"skip existing {jsonl}")
+            evaluator.load_logs(jsonl)
+            _tag_logs(evaluator.human_replay_stats, ckpt, args.exp_name)
+            _tag_logs(evaluator.self_play_stats, ckpt, args.exp_name)
+            if run_hr:
+                all_hr.extend(evaluator.human_replay_stats or [])
+            if run_sp:
+                all_sp.extend(evaluator.self_play_stats or [])
+            continue
         config["load_model_path"] = ckpt
         evaluator.human_replay_stats = None
         evaluator.self_play_stats = None

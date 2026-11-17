@@ -281,6 +281,12 @@ class PuffeRL:
             "scores": np.asarray(info["_plr_scores"], dtype=np.float64),
             "seen": np.asarray(info["_plr_seen"], dtype=bool),
         }
+        if "_plr_temperature" in info:
+            state["temperature"] = float(info["_plr_temperature"])
+            state["staleness_coef"] = float(info["_plr_staleness_coef"])
+            state["score_aggregate"] = str(info["_plr_score_aggregate"])
+            state["score_transform"] = str(info.get("_plr_score_transform", "rank"))
+            state["invert_scores"] = bool(info.get("_plr_invert_scores", False))
         if "_plr_fail_ema" in info and "_plr_coll_ema" in info and "_plr_outcome_n" in info:
             state["fail_ema"] = np.asarray(info["_plr_fail_ema"], dtype=np.float64)
             state["coll_ema"] = np.asarray(info["_plr_coll_ema"], dtype=np.float64)

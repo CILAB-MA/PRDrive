@@ -641,6 +641,11 @@ class Drive(pufferlib.PufferEnv):
             "_plr_worker": int(os.getpid()),
             "_plr_scores": np.asarray(sampler.scores, dtype=np.float64).copy(),
             "_plr_seen": np.asarray(sampler.seen, dtype=bool).copy(),
+            "_plr_temperature": float(sampler.temperature),
+            "_plr_staleness_coef": float(sampler.staleness_coef),
+            "_plr_score_aggregate": str(sampler.score_aggregate),
+            "_plr_score_transform": str(sampler.score_transform),
+            "_plr_invert_scores": bool(sampler.invert_scores),
         }
         tracker = getattr(self, "fail_tracker", None)
         if tracker is not None:
