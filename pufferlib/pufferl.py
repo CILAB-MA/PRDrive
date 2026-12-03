@@ -36,7 +36,12 @@ import pufferlib.vector
 import pufferlib.pytorch
 import pufferlib.utils
 
-from pufferlib.ocean.benchmark.evaluator import Evaluator
+from pufferlib.ocean.benchmark.evaluator import (
+    Evaluator,
+    collect_train_plr_state,
+    save_plr_state,
+    score_tail_map_ids,
+)
 
 try:
     from pufferlib import _C
@@ -232,6 +237,7 @@ class PuffeRL:
         self.last_stats = defaultdict(list)
         self.losses = {}
         self.data = {}
+        self._plr_worker_states = {}
 
         # We only do this for the driver env to save memory
         self.reg_mode = full_args["env"]["reg_mode"]
@@ -258,6 +264,31 @@ class PuffeRL:
             return 0
 
         return (self.global_step - self.last_log_step) / (time.time() - self.last_log_time)
+
+    def _publish_plr_values(self, value):
+        driver = getattr(self.vecenv, "driver_env", None)
+        if driver is None or getattr(driver, "map_score", None) != "max_mc":
+            return
+        if getattr(driver, "level_sampler", None) is None:
+            return
+        self.vecenv.pending_plr_values = value.detach().float().reshape(-1).cpu().numpy()
+
+    def _ingest_plr_info(self, info):
+        if not isinstance(info, dict) or "_plr_scores" not in info:
+            return False
+        pid = int(info.get("_plr_worker", 0))
+        state = {
+            "scores": np.asarray(info["_plr_scores"], dtype=np.float64),
+            "seen": np.asarray(info["_plr_seen"], dtype=bool),
+        }
+        if "_plr_fail_ema" in info and "_plr_coll_ema" in info and "_plr_outcome_n" in info:
+            state["fail_ema"] = np.asarray(info["_plr_fail_ema"], dtype=np.float64)
+            state["coll_ema"] = np.asarray(info["_plr_coll_ema"], dtype=np.float64)
+            state["outcome_n"] = np.asarray(info["_plr_outcome_n"], dtype=np.float64)
+            if "_plr_hit_ema" in info:
+                state["hit_ema"] = np.asarray(info["_plr_hit_ema"], dtype=np.float64)
+        self._plr_worker_states[pid] = state
+        return True
 
     def evaluate(self):
         profile = self.profile
@@ -367,6 +398,8 @@ class PuffeRL:
 
             profile("eval_misc", epoch)
             for i in info:
+                if self._ingest_plr_info(i):
+                    continue
                 for k, v in pufferlib.unroll_nested_dict(i):
                     if isinstance(v, np.ndarray):
                         v = v.tolist()
@@ -376,6 +409,7 @@ class PuffeRL:
                         self.stats[k].append(v)
 
             profile("env", epoch)
+            self._publish_plr_values(value)
             self.vecenv.send(action)
 
         profile("eval_misc", epoch)
@@ -673,8 +707,22 @@ class PuffeRL:
         if self.epoch % self.config["eval"]["eval_interval"] == 0 or done_training:
             human_replay_eval = self.config["eval"]["human_replay_eval"]
             self_play_eval = self.config["eval"]["self_play_eval"]
+            plr_state = collect_train_plr_state(self.vecenv, self._plr_worker_states)
+            self._save_plr_buffer(plr_state)
+            score_tail_ids = None
+            if self_play_eval:
+                eval_cfg = self.full_args.get("eval", {})
+                k = int(eval_cfg.get("score_tail_k", 200))
+                env_cfg = self.full_args.get("env", {})
+                score_tail_ids = score_tail_map_ids(
+                    plr_state,
+                    k=k,
+                    map_dir=env_cfg["map_dir"],
+                    num_maps=int(env_cfg["num_maps"]),
+                    map_score=env_cfg.get("map_score", "max_mc"),
+                )
 
-            self.evaluator = Evaluator(self.full_args, self.logger)
+            self.evaluator = Evaluator(self.full_args, self.logger, map_id_queue=score_tail_ids)
 
             if human_replay_eval:
                 self.evaluator.hr_env = load_env("puffer_drive", self.evaluator.hr_eval_config)
@@ -696,9 +744,8 @@ class PuffeRL:
                 self.evaluator.sp_env.close()
                 self.evaluator.log_videos(eval_mode="self_play", epoch=self.epoch)
 
-            # Get statistics
             if human_replay_eval or self_play_eval:
-                eval_statistics = self.evaluator.collect_stats()
+                eval_statistics = self.evaluator.collect_stats(plr_state=plr_state)
                 self.eval_stats.update(eval_statistics)
                 del self.evaluator
 
@@ -804,6 +851,7 @@ class PuffeRL:
 
         model_name = f"model_{self.config['env']}_{self.epoch:06d}.pt"
         model_path = os.path.join(path, model_name)
+        self._save_plr_buffer(out_dir=path)
         if os.path.exists(model_path):
             return model_path
 
@@ -841,6 +889,29 @@ class PuffeRL:
             self.logger.wandb.run.log_artifact(artifact)
 
         return model_path
+
+    def _save_plr_buffer(self, plr_state=None, out_dir=None):
+        if plr_state is None:
+            plr_state = collect_train_plr_state(self.vecenv, self._plr_worker_states)
+        if plr_state is None:
+            return None
+        if out_dir is None:
+            out_dir = os.path.join(self.config["data_dir"], f"{self.config['env']}_{self.logger.run_id}")
+        os.makedirs(out_dir, exist_ok=True)
+        payload_epoch = self.epoch
+        payload_step = self.global_step
+        save_plr_state(
+            os.path.join(out_dir, f"plr_state_{payload_epoch:06d}.npz"),
+            plr_state,
+            epoch=payload_epoch,
+            global_step=payload_step,
+        )
+        return save_plr_state(
+            os.path.join(out_dir, "plr_state.latest.npz"),
+            plr_state,
+            epoch=payload_epoch,
+            global_step=payload_step,
+        )
 
     def _export_to_bin(self):
         """Export latest checkpoint to .bin for rendering."""
@@ -1195,8 +1266,12 @@ class WandbLogger:
         import wandb
 
         run_name = args.get("wandb_run_name", None)
+        # wandb 0.30 moved this off wandb.util
+        generate_id = getattr(wandb.util, "generate_id", None)
+        if generate_id is None:
+            from wandb.sdk.lib.runid import generate_id
         wandb.init(
-            id=load_id or wandb.util.generate_id(),
+            id=load_id or generate_id(),
             name=run_name,
             project=args["wandb_project"],
             group=args["wandb_group"],
@@ -1464,32 +1539,32 @@ def verify(env_name, args=None, vecenv=None):
         max_frames = 91
         frame_count = 0
 
-    while True:
-        driver.render(draw_traces=True)
+        while True:
+            driver.render(draw_traces=True)
 
-        if verify_mode == "bc_policy":
-            with torch.no_grad():
-                ob_tensor = torch.as_tensor(ob).to(device)
-                logits_list = bc_policy.get_action_dist_logits(ob_tensor)
+            if verify_mode == "bc_policy":
+                with torch.no_grad():
+                    ob_tensor = torch.as_tensor(ob).to(device)
+                    logits_list = bc_policy.get_action_dist_logits(ob_tensor)
 
-                if len(logits_list) == 1:
-                    # Joint action space (classic dynamics)
-                    action = torch.argmax(logits_list[0], dim=-1, keepdim=True)
-                else:
-                    # Multi-head (delta_local)
-                    action = torch.stack([torch.argmax(l, dim=-1) for l in logits_list], dim=-1)
+                    if len(logits_list) == 1:
+                        # Joint action space (classic dynamics)
+                        action = torch.argmax(logits_list[0], dim=-1, keepdim=True)
+                    else:
+                        # Multi-head (delta_local)
+                        action = torch.stack([torch.argmax(l, dim=-1) for l in logits_list], dim=-1)
 
-                action = action.cpu().numpy().reshape(vecenv.action_space.shape)
-        else:
-            # Expert replay / inferred expert actions: env handles actions internally, just need a shape
-            action = vecenv.action_space.sample()
+                    action = action.cpu().numpy().reshape(vecenv.action_space.shape)
+            else:
+                # Expert replay / inferred expert actions: env handles actions internally, just need a shape
+                action = vecenv.action_space.sample()
 
-        ob, reward, done, truncated, info = vecenv.step(action)
+            ob, reward, done, truncated, info = vecenv.step(action)
 
-        if driver.render_mode == 1:
-            frame_count += 1
-            if frame_count >= max_frames or done.all() or truncated.all():
-                break
+            if driver.render_mode == 1:
+                frame_count += 1
+                if frame_count >= max_frames or done.all() or truncated.all():
+                    break
 
     vecenv.close()
 

@@ -16,6 +16,20 @@ import pufferlib
 # WOSAC eval
 from pufferlib.ocean.benchmark import metrics
 from pufferlib.ocean.benchmark import estimators
+from pufferlib.ocean.drive.level_sampler import (
+    merge_sampler_states,
+    score_replay_weights,
+)
+from pufferlib.ocean.benchmark.structure import (
+    FAIL_COLLISION_EMA,
+    FAIL_MULTI_HIT,
+    FAIL_STRUCTURAL_TOP1,
+    MIN_OUTCOME_EPISODES,
+    STRUCTURE_CATEGORIES,
+    classify_structure,
+    fail_top1_share,
+    fail_worst_stat,
+)
 
 
 _METRIC_FIELD_NAMES = [
@@ -240,8 +254,8 @@ class WOSACEvaluator:
                             action, logprob, _ = pufferlib.pytorch.sample_logits(logits)
                             action_np = action.cpu().numpy().reshape(puffer_env.action_space.shape)
 
-                        if isinstance(logits, torch.distributions.Normal):
-                            action_np = np.clip(action_np, puffer_env.action_space.low, puffer_env.action_space.high)
+                if isinstance(logits, torch.distributions.Normal):
+                    action_np = np.clip(action_np, puffer_env.action_space.low, puffer_env.action_space.high)
 
                 obs, rewards, terminals, truncations, infos = puffer_env.step(action_np)
 
@@ -806,12 +820,301 @@ class WOSACEvaluator:
             plt.savefig(f"trajectory_comparison_agent_{agent_idx}.png")
 
 
+def load_controllable_counts(map_dir, num_maps):
+    path = os.path.join(str(map_dir), "controllable_counts.npy")
+    if not os.path.isfile(path):
+        return None
+    counts = np.asarray(np.load(path))
+    return np.asarray(counts[: min(int(num_maps), len(counts))], dtype=np.int32)
+
+
+def structure_scalars(logs, prefix="analyze/structure", plr_state=None):
+    populated = [
+        log
+        for log in logs or []
+        if log and float(log.get("n", 0) or 0) > 0 and "score" in log and "_plr_scores" not in log
+    ]
+    packed = unpack_plr_state(plr_state) if plr_state is not None else None
+    fail_all = None if packed is None else packed.get("fail_ema")
+    n_all = None if packed is None else packed.get("outcome_n")
+    if fail_all is not None:
+        fail_all = np.asarray(fail_all)
+        n_all = None if n_all is None else np.asarray(n_all)
+    map_categories = {}
+    counts = {cat: 0 for cat in STRUCTURE_CATEGORIES}
+    for log in populated:
+        fail_row = n_row = None
+        mid = log.get("map_id")
+        if fail_all is not None and n_all is not None and mid is not None:
+            idx = int(mid)
+            if 0 <= idx < fail_all.shape[0] and idx < n_all.shape[0]:
+                fail_row = fail_all[idx]
+                n_row = n_all[idx]
+        cat = classify_structure(log, fail_ema=fail_row, outcome_n=n_row)
+        counts[cat] += 1
+        if "map_id" in log:
+            map_categories[int(log["map_id"])] = cat
+
+    n_scen = float(len(populated))
+    stats = {f"{prefix}/{cat}_n": float(counts[cat]) for cat in STRUCTURE_CATEGORIES}
+    stats[f"{prefix}/maps"] = n_scen
+    if n_scen:
+        for cat in STRUCTURE_CATEGORIES:
+            stats[f"{prefix}/{cat}_share"] = float(counts[cat] / n_scen)
+    return stats, map_categories
+
+
+def unpack_plr_state(plr_state):
+    """Accept (scores, seen), an outcomes tuple, or a dict."""
+    if plr_state is None:
+        return None
+    if isinstance(plr_state, dict):
+        return {
+            "scores": plr_state.get("scores"),
+            "seen": plr_state.get("seen"),
+            "fail_ema": plr_state.get("fail_ema"),
+            "coll_ema": plr_state.get("coll_ema"),
+            "hit_ema": plr_state.get("hit_ema"),
+            "outcome_n": plr_state.get("outcome_n"),
+        }
+    scores, seen = plr_state[0], plr_state[1]
+    fail = coll = hits = n = None
+    if len(plr_state) >= 6:
+        fail, coll, hits, n = plr_state[2], plr_state[3], plr_state[4], plr_state[5]
+    elif len(plr_state) >= 5:
+        fail, coll, n = plr_state[2], plr_state[3], plr_state[4]
+    return {
+        "scores": scores,
+        "seen": seen,
+        "fail_ema": fail,
+        "coll_ema": coll,
+        "hit_ema": hits,
+        "outcome_n": n,
+    }
+
+
+def analyze_scenario_results(logs, plr_state=None, prefix="analyze", map_score="max_mc"):
+    """Structure split plus window means, keyed for wandb ``analyze/`` panels."""
+    populated = [
+        log
+        for log in logs or []
+        if log and float(log.get("n", 0) or 0) > 0 and "score" in log and "_plr_scores" not in log
+    ]
+    stats = {f"{prefix}/maps": float(len(populated))}
+    struct_stats, map_categories = structure_scalars(
+        populated, prefix=f"{prefix}/structure", plr_state=plr_state
+    )
+    stats.update(struct_stats)
+    for lens, key, invert in (
+        ("success", "score", False),
+        ("failure", "collision_rate", True),
+        ("return", "episode_return", False),
+    ):
+        rates, ns = [], []
+        for log in populated:
+            if key not in log:
+                continue
+            value = float(log[key])
+            rates.append((1.0 - value) if invert else value)
+            ns.append(float(log["n"]))
+        if ns:
+            nsum = float(sum(ns))
+            stats[f"{prefix}/{lens}/rate"] = float(sum(r * n for r, n in zip(rates, ns)) / nsum)
+    if plr_state is None or not map_categories:
+        return stats
+    packed = unpack_plr_state(plr_state)
+    scores = np.asarray(packed["scores"], dtype=np.float64).reshape(-1)
+    seen = np.asarray(packed["seen"], dtype=bool).reshape(-1)
+    ids = np.fromiter(map_categories.keys(), dtype=np.int64)
+    ids = ids[(ids >= 0) & (ids < scores.shape[0])]
+    if ids.size == 0:
+        return stats
+    struct = f"{prefix}/structure"
+    cats = np.array([map_categories[int(i)] for i in ids])
+    window_seen = seen[ids]
+    score_name = str(map_score or "max_mc").lower().replace("-", "_")
+    weights = score_replay_weights(
+        scores, seen, invert_scores=score_name in ("return", "episode_return")
+    )
+    denom_ids = ids[window_seen]
+    denom = float(weights[denom_ids].sum()) if denom_ids.size else 0.0
+    for cat in STRUCTURE_CATEGORIES:
+        mask = (cats == cat) & window_seen
+        stats[f"{struct}/plr_mean_{cat}"] = float(scores[ids[mask]].mean()) if mask.any() else 0.0
+        stats[f"{struct}/plr_weight_{cat}"] = (
+            float(weights[ids[mask]].sum() / denom) if denom > 0 and mask.any() else 0.0
+        )
+    fail_ema = packed.get("fail_ema")
+    coll_ema = packed.get("coll_ema")
+    outcome_n = packed.get("outcome_n")
+    if fail_ema is None or coll_ema is None or outcome_n is None:
+        return stats
+    fail_ema = np.asarray(fail_ema, dtype=np.float64)
+    coll_ema = np.asarray(coll_ema, dtype=np.float64)
+    outcome_n = np.asarray(outcome_n, dtype=np.float64)
+    hit_ema = packed.get("hit_ema")
+    hit_ema = np.zeros_like(fail_ema) if hit_ema is None else np.asarray(hit_ema, dtype=np.float64)
+    if fail_ema.ndim != 2 or fail_ema.shape != coll_ema.shape or fail_ema.shape != outcome_n.shape:
+        return stats
+    if hit_ema.shape != fail_ema.shape:
+        hit_ema = np.zeros_like(fail_ema)
+    n_maps = fail_ema.shape[0]
+    structural = oneoff = crash = dnf = multi = 0
+    top1s = []
+    worst_hits = []
+    for map_id, cat in zip(ids, cats):
+        if cat != "localized_failure":
+            continue
+        idx = int(map_id)
+        if idx < 0 or idx >= n_maps:
+            continue
+        top1 = fail_top1_share(fail_ema[idx], outcome_n[idx], min_episodes=MIN_OUTCOME_EPISODES)
+        if top1 is None:
+            continue
+        top1s.append(top1)
+        if top1 >= FAIL_STRUCTURAL_TOP1:
+            structural += 1
+        else:
+            oneoff += 1
+        worst_coll = fail_worst_stat(
+            fail_ema[idx], coll_ema[idx], outcome_n[idx], min_episodes=MIN_OUTCOME_EPISODES
+        )
+        if worst_coll is None:
+            continue
+        if worst_coll >= FAIL_COLLISION_EMA:
+            crash += 1
+        else:
+            dnf += 1
+        hits = fail_worst_stat(
+            fail_ema[idx], hit_ema[idx], outcome_n[idx], min_episodes=MIN_OUTCOME_EPISODES
+        )
+        if hits is None:
+            continue
+        worst_hits.append(hits)
+        if hits >= FAIL_MULTI_HIT:
+            multi += 1
+    n_out = float(len(top1s))
+    n_mode = float(crash + dnf)
+    n_hit = float(len(worst_hits))
+    stats[f"{struct}/lf_outcomes_n"] = n_out
+    stats[f"{struct}/lf_structural_share"] = float(structural / n_out) if n_out else 0.0
+    stats[f"{struct}/lf_oneoff_share"] = float(oneoff / n_out) if n_out else 0.0
+    stats[f"{struct}/lf_mean_top1"] = float(np.mean(top1s)) if top1s else 0.0
+    stats[f"{struct}/lf_fail_is_collision"] = float(crash / n_mode) if n_mode else 0.0
+    stats[f"{struct}/lf_fail_is_dnf"] = float(dnf / n_mode) if n_mode else 0.0
+    stats[f"{struct}/lf_worst_hits"] = float(np.mean(worst_hits)) if worst_hits else 0.0
+    stats[f"{struct}/lf_multi_hit_share"] = float(multi / n_hit) if n_hit else 0.0
+    return stats
+
+
+def score_tail_map_ids(plr_state, k, map_dir, num_maps, tail=None, map_score="max_mc"):
+    """Live hard-k training maps from the current sampler state.
+
+    Defaults to the hard end of the stored score: high MaxMC/learnability
+    (/learnability_hard), low episode-return. Rank transform is not applied.
+    Falls back to file-order maps if nothing has been seen yet.
+    """
+    k = int(k) if k is not None else 200
+    num_maps = int(num_maps)
+    counts = load_controllable_counts(map_dir, num_maps)
+    if tail is None:
+        name = str(map_score or "max_mc").lower().replace("-", "_")
+        tail = "low" if name in ("return", "episode_return") else "high"
+    if plr_state is not None:
+        packed = unpack_plr_state(plr_state)
+        scores = np.asarray(packed["scores"], dtype=np.float64).reshape(-1)
+        seen = np.asarray(packed["seen"], dtype=bool).reshape(-1)
+        ids = np.flatnonzero(seen[: min(scores.shape[0], seen.shape[0])])
+        if counts is not None:
+            counts = np.asarray(counts)
+            ids = ids[ids < len(counts)]
+            ids = ids[np.asarray(counts[ids]) > 0]
+        if ids.size:
+            k = min(max(k, 1), int(ids.size))
+            order = np.argsort(scores[ids], kind="mergesort")
+            picked = ids[order[-k:] if tail == "high" else order[:k]]
+            return np.asarray(picked, dtype=np.int32)
+    chosen = []
+    for map_id in range(max(num_maps, 1)):
+        n = 1 if counts is None or map_id >= len(counts) else int(counts[map_id])
+        if n <= 0:
+            continue
+        chosen.append(map_id)
+        if len(chosen) >= max(k, 1):
+            break
+    return np.asarray(chosen or [0], dtype=np.int32)
+
+
+def save_plr_state(path, plr_state, epoch=None, global_step=None):
+    if plr_state is None:
+        return None
+    packed = unpack_plr_state(plr_state)
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    payload = {
+        "scores": np.asarray(packed["scores"], dtype=np.float64),
+        "seen": np.asarray(packed["seen"], dtype=bool),
+        "epoch": np.int64(-1 if epoch is None else epoch),
+        "global_step": np.int64(-1 if global_step is None else global_step),
+    }
+    if packed.get("fail_ema") is not None:
+        payload["fail_ema"] = np.asarray(packed["fail_ema"], dtype=np.float64)
+        payload["coll_ema"] = np.asarray(packed["coll_ema"], dtype=np.float64)
+        payload["outcome_n"] = np.asarray(packed["outcome_n"], dtype=np.float64)
+        if packed.get("hit_ema") is not None:
+            payload["hit_ema"] = np.asarray(packed["hit_ema"], dtype=np.float64)
+    np.savez_compressed(path, **payload)
+    return path
+
+
+def load_plr_state(path):
+    with np.load(path) as data:
+        scores = np.asarray(data["scores"], dtype=np.float64)
+        seen = np.asarray(data["seen"], dtype=bool)
+        epoch = int(data["epoch"]) if "epoch" in data else None
+        global_step = int(data["global_step"]) if "global_step" in data else None
+    return scores, seen, epoch, global_step
+
+
+def collect_train_plr_state(vecenv, worker_states=None):
+    if worker_states:
+        merged = merge_sampler_states(worker_states.values())
+        if merged is None:
+            return None
+        return merged if isinstance(merged, dict) else {"scores": merged[0], "seen": merged[1]}
+    states = []
+    envs = getattr(vecenv, "envs", None)
+    if envs:
+        candidates = [env for env in envs if getattr(env, "level_sampler", None) is not None]
+    elif not hasattr(vecenv, "processes"):
+        driver = getattr(vecenv, "driver_env", None)
+        candidates = [driver] if getattr(driver, "level_sampler", None) is not None else []
+    else:
+        candidates = []
+    for env in candidates:
+        state = {"scores": env.level_sampler.scores, "seen": env.level_sampler.seen}
+        tracker = getattr(env, "fail_tracker", None)
+        if tracker is not None:
+            state.update(tracker.state_dict())
+        states.append(state)
+    if not states:
+        return None
+    merged = merge_sampler_states(states)
+    if merged is None:
+        return None
+    return merged if isinstance(merged, dict) else {"scores": merged[0], "seen": merged[1]}
+
+
 class Evaluator:
     """Evaluates policies in self_play or human_replay mode, with optional rendering.
 
     Initializes the eval envs needed based on eval config flags:
     - human_replay_eval: creates sp_env + hr_env
     - render_eval: creates sp_env (if not already created)
+
+    Self-play eval rolls the current hard-k training maps by the live PLR
+    score (high MaxMC/learnability; k matches human-replay's 200
+    validation maps) and labels them from the training fail EMA, not the
+    single eval roll. Human-replay eval stays on ``eval.map_dir``.
     """
 
     RENDER_FIRST = "first"
@@ -819,10 +1122,11 @@ class Evaluator:
     RENDER_WORST_SCORE = "worst_score"
     RENDER_WORST_COLLISION = "worst_collision"
 
-    def __init__(self, configs, logger=None):
+    def __init__(self, configs, logger=None, map_id_queue=None):
         self.configs = configs
         self.logger = logger
-        self.sim_steps = 90
+        # Match the training C horizon so timeout maps still call add_log.
+        self.sim_steps = int(configs["env"].get("episode_length") or 110)
         self.self_play_stats = None
         self.human_replay_stats = None
         self.sp_env = None
@@ -830,6 +1134,10 @@ class Evaluator:
         self.render_env_idx = 0  # Which of the vecenvs to use for rendering
         self.inference_lambda_values = [0.0, 0.01, 0.05, 0.2]
         self.lambda_sweep_results = {}  # {lambda_val: collision_rate}
+        self.train_sp_queue = None
+        self.train_num_maps = int(configs["env"]["num_maps"])
+        self.train_map_dir = configs["env"]["map_dir"]
+        self.map_id_queue = None if map_id_queue is None else np.asarray(map_id_queue, dtype=np.int32)
 
         self._unpack_eval_configs(configs)
 
@@ -841,7 +1149,7 @@ class Evaluator:
         eval_config["env"]["map_dir"] = eval_config["eval"]["map_dir"]
         eval_config["env"]["num_maps"] = 200  # Interactive validation set
         eval_config["env"]["num_agents"] = eval_config["eval"]["num_eval_agents"]
-        eval_config["env"]["episode_length"] = 130
+        eval_config["env"]["episode_length"] = int(self.sim_steps)
         eval_config["vec"] = dict(backend=backend, num_envs=1)
         eval_config["env"]["fix_lambdas"] = True
         eval_config["env"]["fix_rewards"] = True  # Fix to the ini file ones for all agents
@@ -849,12 +1157,34 @@ class Evaluator:
         eval_config["env"]["lambda_value"] = configs["env"]["lambda_value"]
         eval_config["env"]["obs_partner_noise_speed"] = 0.0
         eval_config["env"]["obs_partner_noise_pos"] = 0.0
+        eval_config["env"]["map_sampling_strategy"] = "uniform"
 
         self.hr_eval_config = copy.deepcopy(eval_config)
         self.hr_eval_config["env"]["control_mode"] = "control_sdc_only"
         self.hr_eval_config["env"]["goal_behavior"] = 0  # Remove and terminate at goal
         self.sp_eval_config = copy.deepcopy(eval_config)
         self.sp_eval_config["env"]["control_mode"] = "control_agents"
+        # SP eval uses the training pool. HR stays on val.
+        self.sp_eval_config["env"]["map_dir"] = self.train_map_dir
+        self.sp_eval_config["env"]["num_maps"] = self.train_num_maps
+        k = int(self.configs["eval"].get("score_tail_k", 200))
+        if self.map_id_queue is not None and len(self.map_id_queue) > 0:
+            queue = np.ascontiguousarray(self.map_id_queue, dtype=np.int32)
+        else:
+            queue = score_tail_map_ids(None, k, self.train_map_dir, self.train_num_maps)
+        queue = np.asarray(queue, dtype=np.int32)
+        counts = load_controllable_counts(self.train_map_dir, self.train_num_maps)
+        n_agents = 0
+        for map_id in queue:
+            if counts is None or not (0 <= int(map_id) < len(counts)):
+                n_agents += 1
+            else:
+                n_agents += max(int(counts[int(map_id)]), 1)
+        n_agents = max(n_agents, 1)
+        self.sp_eval_config["env"]["map_id_queue"] = queue
+        self.sp_eval_config["env"]["num_agents"] = int(n_agents)
+        self.train_sp_queue = queue
+        self.train_sp_queue_agents = n_agents
         self.render_select_mode = self.configs["eval"]["render_select_mode"]
         self.render_sp_rollout = self.configs["eval"]["render_self_play_eval"]
         self.render_hr_rollout = self.configs["eval"]["render_human_replay_eval"]
@@ -916,12 +1246,27 @@ class Evaluator:
             view_mode=view_mode,
         )
 
+        env_statistics = self._attach_map_ids(driver, env_statistics)
+
         if mode == "self_play":
             self.self_play_stats = env_statistics
-            self.self_play_stats[0]["render_env_idx"] = render_env_idx
+            if self.self_play_stats and self.self_play_stats[0]:
+                self.self_play_stats[0]["render_env_idx"] = render_env_idx
         elif mode == "human_replay":
             self.human_replay_stats = env_statistics
-            self.human_replay_stats[0]["render_env_idx"] = render_env_idx
+            if self.human_replay_stats and self.human_replay_stats[0]:
+                self.human_replay_stats[0]["render_env_idx"] = render_env_idx
+
+    def _attach_map_ids(self, driver, logs):
+        if not logs:
+            return logs
+        map_ids = getattr(driver, "map_ids", None)
+        for i, log in enumerate(logs):
+            if not log:
+                continue
+            if map_ids is not None and i < len(map_ids):
+                log["map_id"] = int(map_ids[i])
+        return logs
 
     def _run_rollout(self, policy, env, mode, render_env_idx=None, per_env_logs=False, view_mode=None):
         """Run a single rollout. If render_env_idx is not None, render that env."""
@@ -1106,7 +1451,7 @@ class Evaluator:
         for p in video_files:
             os.remove(p)
 
-    def collect_stats(self):
+    def collect_stats(self, plr_state=None):
         stats = {}
 
         if self.human_replay_stats is not None:
@@ -1127,5 +1472,38 @@ class Evaluator:
                 stats["eval/sp_mean_did_collide"] = float(np.mean(did_collide))
                 stats["eval/sp_score"] = float(np.mean([log["score"] for log in populated]))
                 stats["eval/sp_num_agents"] = float(np.mean([log["n"] for log in populated]))
+            map_score = self.configs.get("env", {}).get("map_score", "max_mc")
+            if plr_state is not None:
+                packed = unpack_plr_state(plr_state)
+                scores = np.asarray(packed["scores"], dtype=np.float64).reshape(-1)
+                seen = np.asarray(packed["seen"], dtype=bool).reshape(-1)
+                k = int(self.configs.get("eval", {}).get("score_tail_k", 200))
+                for tail, prefix in (("low", "analyze/lowk"), ("high", "analyze/highk")):
+                    ids = np.asarray(
+                        score_tail_map_ids(
+                            plr_state,
+                            k,
+                            self.train_map_dir,
+                            self.train_num_maps,
+                            tail=tail,
+                            map_score=map_score,
+                        ),
+                        dtype=np.int64,
+                    )
+                    stats[f"{prefix}/k"] = float(ids.size)
+                    stats[f"{prefix}/seen_n"] = float(seen.sum())
+                    ids = ids[(ids >= 0) & (ids < scores.shape[0])]
+                    if ids.size:
+                        selected = scores[ids]
+                        stats[f"{prefix}/plr_mean"] = float(selected.mean())
+                        stats[f"{prefix}/plr_min"] = float(selected.min())
+                        stats[f"{prefix}/plr_max"] = float(selected.max())
+            stats.update(
+                analyze_scenario_results(
+                    self.self_play_stats,
+                    plr_state=plr_state,
+                    map_score=map_score,
+                )
+            )
 
         return stats
