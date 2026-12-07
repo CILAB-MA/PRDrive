@@ -41,6 +41,12 @@ def parse_args():
     )
     parser.add_argument("--num-maps", type=int, default=10000,)
     parser.add_argument("--max-agents", type=int, default=2048,)
+    parser.add_argument(
+        "--sim-steps",
+        type=int,
+        default=None,
+        help="Steps per rollout (default: episode_length from drive.ini). Use e.g. 200 for 201-step map binaries.",
+    )
     parser.add_argument("--mode", type=str, default="both", choices=["self_play", "human_replay", "both"])
     parser.add_argument("--result-dir", type=str, default=None)
     parser.add_argument("--device", type=str, default="cuda")
@@ -234,6 +240,7 @@ def main():
         num_maps=args.num_maps,
         success=args.success,
         max_localized_cars=args.max_localized_cars,
+        sim_steps=args.sim_steps,
     )
 
     run_hr = args.mode in ("human_replay", "both")

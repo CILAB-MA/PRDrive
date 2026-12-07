@@ -235,12 +235,15 @@ class PerScenarioEvaluator:
         num_maps=None,
         success="score",
         max_localized_cars=MAX_LOCALIZED_CARS,
+        sim_steps=None,
     ):
         if success not in ("score", "completion"):
             raise ValueError("success must be 'score' or 'completion'")
         self.configs = configs
         self.logger = logger
-        self.sim_steps = int(configs["env"].get("episode_length") or 110)
+        # Steps per rollout. Default: the config's episode_length. Override for longer maps
+        # (e.g. 200 for 201-step nuPlan binaries made with --trajectory-length 201).
+        self.sim_steps = int(sim_steps or configs["env"].get("episode_length") or 110)
         self.self_play_stats = None
         self.human_replay_stats = None
         self.sp_env = None
