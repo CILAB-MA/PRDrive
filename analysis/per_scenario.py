@@ -13,10 +13,15 @@ import torch
 
 import pufferlib
 from pufferlib.ocean.benchmark.structure import (
+    EVAL_N_EPISODES,
+    FAIL_CAR_EMA,
+    FailTracker,
     MAX_LOCALIZED_CARS,
+    MIN_OUTCOME_EPISODES,
     STRUCTURE_CATEGORIES,
     classify_structure,
-    majority_structure,
+    fail_top1_share,
+    fail_worst_stat,
 )
 
 METRIC_KEYS = (
@@ -235,6 +240,7 @@ class PerScenarioEvaluator:
         num_maps=None,
         success="score",
         max_localized_cars=MAX_LOCALIZED_CARS,
+        n_episodes=EVAL_N_EPISODES,
     ):
         if success not in ("score", "completion"):
             raise ValueError("success must be 'score' or 'completion'")
@@ -250,6 +256,7 @@ class PerScenarioEvaluator:
         self.success = success
         self.success_col = "completion_rate" if success == "completion" else "score"
         self.max_localized_cars = int(max_localized_cars)
+        self.n_episodes = max(int(n_episodes), 1)
         self._unpack_eval_configs(configs)
 
     def _unpack_eval_configs(self, configs):
@@ -306,16 +313,22 @@ class PerScenarioEvaluator:
 
     def rollout(self, policy, mode="self_play"):
         env = self.hr_env if mode == "human_replay" else self.sp_env
-        env_statistics = self._run_rollout(policy, env, mode, per_env_logs=True)
-        env_statistics = self._attach_scenario_ids(env, env_statistics, mode)
-
+        ep_logs, rewards, dones = [], [], []
+        for ep in range(self.n_episodes):
+            logs, rew, done = self._run_rollout(policy, env, mode, per_env_logs=True, seed=ep)
+            ep_logs.append(self._attach_scenario_ids(env, logs, mode))
+            rewards.append(rew)
+            dones.append(done)
+        env_statistics = self._merge_eval_logs(
+            env, ep_logs, np.concatenate(rewards, axis=0), np.concatenate(dones, axis=0)
+        )
         if mode == "self_play":
             self.self_play_stats = (self.self_play_stats or []) + list(env_statistics or [])
         elif mode == "human_replay":
             self.human_replay_stats = (self.human_replay_stats or []) + list(env_statistics or [])
         return env_statistics
 
-    def _run_rollout(self, policy, env, mode, render_env_idx=None, per_env_logs=False, view_mode=None):
+    def _run_rollout(self, policy, env, mode, render_env_idx=None, per_env_logs=False, view_mode=None, seed=0):
         from pufferlib.ocean.drive.drive import RenderView
 
         if view_mode is None:
@@ -325,7 +338,7 @@ class PerScenarioEvaluator:
         num_agents = env.observation_space.shape[0]
         device = self.configs["train"]["device"]
 
-        obs, _info = env.reset()
+        obs, _info = env.reset(seed=seed)
         terminals = np.zeros(num_agents, dtype=bool)
         state = {}
         if self.configs["train"]["use_rnn"]:
@@ -335,6 +348,7 @@ class PerScenarioEvaluator:
             )
 
         info_list = []
+        rewards_t, dones_t = [], []
         for _time_idx in range(self.sim_steps):
             if render_env_idx is not None:
                 term = bool(np.asarray(terminals).reshape(-1)[render_env_idx]) if mode == "human_replay" else False
@@ -350,12 +364,85 @@ class PerScenarioEvaluator:
             if isinstance(logits, torch.distributions.Normal):
                 action_np = np.clip(action_np, env.action_space.low, env.action_space.high)
 
-            obs, _rewards, terminals, truncated, info_list = env.step(action_np, per_env_logs=per_env_logs)
-
+            obs, rewards, terminals, truncated, info_list = env.step(action_np, per_env_logs=per_env_logs)
+            rewards_t.append(np.asarray(rewards, dtype=np.float64).reshape(-1).copy())
+            dones_t.append(
+                np.logical_or(np.asarray(terminals).reshape(-1), np.asarray(truncated).reshape(-1)).astype(np.float64)
+            )
             if np.asarray(truncated).all():
                 break
 
-        return info_list
+        if not rewards_t:
+            empty = np.zeros((0, num_agents), dtype=np.float64)
+            return info_list, empty, empty
+        return info_list, np.stack(rewards_t), np.stack(dones_t)
+
+    def _mean_map_log(self, rows):
+        rows = [row for row in rows if row and float(row.get("n") or 0) > 0]
+        if not rows:
+            return {}
+        out = dict(rows[0])
+        n_sum = float(sum(float(row.get("n") or 0) for row in rows))
+        out["n"] = n_sum / len(rows)
+        for key in RATE_KEYS:
+            weighted = [row[key] * row.get("n", 0.0) for row in rows if key in row]
+            if weighted and n_sum:
+                out[key] = float(sum(weighted) / n_sum)
+        return out
+
+    def _attach_fail_stats(self, log, rewards, dones):
+        n_cars = int(rewards.shape[1])
+        tracker = FailTracker(1, max_controlled_agents=max(n_cars, 1), alpha=1.0)
+        tracker.update(0, rewards=rewards, dones=dones)
+        fail = tracker.fail_ema[0, :n_cars]
+        coll = tracker.coll_ema[0, :n_cars]
+        hit = tracker.hit_ema[0, :n_cars]
+        visits = tracker.outcome_n[0, :n_cars]
+        log["fail_ema"] = fail.tolist()
+        log["coll_ema"] = coll.tolist()
+        log["hit_ema"] = hit.tolist()
+        log["outcome_n"] = visits.tolist()
+        log["n_eval_episodes"] = int(self.n_episodes)
+        top1 = fail_top1_share(fail, visits)
+        worst_hits = fail_worst_stat(fail, hit, visits)
+        log["fail_top1_share"] = None if top1 is None else float(top1)
+        log["fail_worst_hits"] = None if worst_hits is None else float(worst_hits)
+        n_fail = 0
+        worst = 0.0
+        for p_fail, n in zip(fail, visits):
+            if float(n) < float(MIN_OUTCOME_EPISODES):
+                continue
+            if float(p_fail) > float(FAIL_CAR_EMA):
+                n_fail += 1
+                worst = max(worst, float(p_fail))
+        log["n_fail_cars"] = int(n_fail)
+        log["fail_worst"] = float(worst)
+        log["category"] = classify_structure(
+            log,
+            max_localized_cars=self.max_localized_cars,
+            score_key=self.success_col,
+            fail_ema=fail,
+            outcome_n=visits,
+        )
+        return log
+
+    def _merge_eval_logs(self, env, ep_logs, rewards, dones):
+        driver = env.driver_env
+        n_env = int(getattr(driver, "num_envs", 0) or 0)
+        offsets = driver.agent_offsets
+        merged = []
+        for env_idx in range(n_env):
+            rows = [logs[env_idx] for logs in ep_logs if logs and env_idx < len(logs)]
+            log = self._mean_map_log(rows)
+            if not log:
+                continue
+            sl = slice(int(offsets[env_idx]), int(offsets[env_idx + 1]))
+            if sl.start >= sl.stop or rewards.shape[1] < sl.stop:
+                merged.append(log)
+                continue
+            self._attach_fail_stats(log, rewards[:, sl], dones[:, sl])
+            merged.append(log)
+        return merged
 
     def _attach_scenario_ids(self, env, logs, mode):
         if not logs:
@@ -377,12 +464,15 @@ class PerScenarioEvaluator:
         return logs
 
     def failure_logs(self):
-        """One env log per failed scene (score below solved threshold)."""
-        return [
-            log
-            for log in self._populated_logs()
-            if float(log.get(self.success_col, log.get("score", 1.0))) < 0.999
-        ]
+        """One env log per failed scene (persistent leftover or score below solved)."""
+        out = []
+        for log in self._populated_logs():
+            if int(log.get("n_fail_cars") or 0) > 0:
+                out.append(log)
+                continue
+            if float(log.get(self.success_col, log.get("score", 1.0))) < 0.999:
+                out.append(log)
+        return out
 
     def load_logs(self, jsonl_path):
         hr, sp = [], []
@@ -576,13 +666,26 @@ class PerScenarioEvaluator:
             agg["success_rate"] = success_rate
             agg["success"] = success_rate * n_mean
             agg["failures"] = n_mean - agg["success"]
-            agg["category"] = majority_structure(
-                classify_structure(
-                    row,
-                    max_localized_cars=self.max_localized_cars,
-                    score_key=self.success_col,
-                )
-                for row in rows
+            first = rows[0]
+            for key in (
+                "fail_ema",
+                "coll_ema",
+                "hit_ema",
+                "outcome_n",
+                "n_eval_episodes",
+                "fail_top1_share",
+                "fail_worst",
+                "fail_worst_hits",
+                "n_fail_cars",
+            ):
+                if key in first:
+                    agg[key] = first[key]
+            agg["category"] = classify_structure(
+                agg,
+                max_localized_cars=self.max_localized_cars,
+                score_key=self.success_col,
+                fail_ema=first.get("fail_ema"),
+                outcome_n=first.get("outcome_n"),
             )
             out.append(agg)
         return pd.DataFrame(out).sort_values(["mode", "map_id"]).reset_index(drop=True)

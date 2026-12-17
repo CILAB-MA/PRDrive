@@ -277,6 +277,7 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     OVERRIDE_FLOAT(obs_partner_noise_speed);
     OVERRIDE_FLOAT(obs_partner_noise_pos);
     OVERRIDE_FLOAT(reward_goal);
+    OVERRIDE_FLOAT(reward_goal_progress);
     OVERRIDE_INT(collision_behavior);
     OVERRIDE_INT(offroad_behavior);
     OVERRIDE_FLOAT(dt);
@@ -303,6 +304,7 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->obs_partner_noise_speed = conf.obs_partner_noise_speed;
     env->obs_partner_noise_pos = conf.obs_partner_noise_pos;
     env->reward_goal = conf.reward_goal;
+    env->reward_goal_progress = conf.reward_goal_progress;
     env->fix_rewards = conf.fix_rewards;
     env->fix_lambdas = conf.fix_lambdas;
     env->lambda_value = conf.lambda_value;
@@ -333,6 +335,39 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->init_steps = init_steps;
     env->timestep = init_steps;
     env->async_resets = conf.async_resets;
+    env->her_ego_xy = NULL;
+    env->her_ego_heading = NULL;
+    env->her_goal_xy = NULL;
+    // Optional HER side-channels: contiguous float32 arrays of shape (max_agents, 2)
+    // passed as kwargs. Missing/None keeps pointers NULL (HER disabled for this env).
+    {
+        const char *her_keys[] = {"her_ego_xy", "her_ego_heading", "her_goal_xy"};
+        float **her_ptrs[] = {&env->her_ego_xy, &env->her_ego_heading, &env->her_goal_xy};
+        for (int hi = 0; hi < 3; hi++) {
+            PyObject *arr_obj = kwargs ? PyDict_GetItemString(kwargs, her_keys[hi]) : NULL;
+            if (!arr_obj || arr_obj == Py_None) {
+                continue;
+            }
+            if (!PyObject_TypeCheck(arr_obj, &PyArray_Type)) {
+                PyErr_Format(PyExc_TypeError, "%s must be a NumPy array", her_keys[hi]);
+                return -1;
+            }
+            PyArrayObject *arr = (PyArrayObject *)arr_obj;
+            if (!PyArray_ISCONTIGUOUS(arr) || PyArray_TYPE(arr) != NPY_FLOAT32) {
+                PyErr_Format(PyExc_ValueError, "%s must be contiguous float32", her_keys[hi]);
+                return -1;
+            }
+            if (PyArray_NDIM(arr) != 2 || PyArray_DIM(arr, 1) != 2) {
+                PyErr_Format(PyExc_ValueError, "%s must have shape (N, 2)", her_keys[hi]);
+                return -1;
+            }
+            if (PyArray_DIM(arr, 0) < max_agents) {
+                PyErr_Format(PyExc_ValueError, "%s first dim must be >= max_agents", her_keys[hi]);
+                return -1;
+            }
+            *her_ptrs[hi] = (float *)PyArray_DATA(arr);
+        }
+    }
     init(env);
     return 0;
 }
@@ -342,6 +377,11 @@ static int my_log(PyObject *dict, Log *log) {
     assign_to_dict(dict, "score", log->score);
     assign_to_dict(dict, "offroad_rate", log->offroad_rate);
     assign_to_dict(dict, "collision_rate", log->collision_rate);
+    assign_to_dict(dict, "initial_overlap_at_goal_rate", log->initial_overlap_at_goal_rate);
+    assign_to_dict(dict, "initial_overlap_rate", log->initial_overlap_rate);
+    assign_to_dict(dict, "initial_overlap_worsened_rate", log->initial_overlap_worsened_rate);
+    assign_to_dict(dict, "initial_overlap_unresolved_rate", log->initial_overlap_unresolved_rate);
+    assign_to_dict(dict, "initial_overlap_peak_increase_m", log->initial_overlap_peak_increase_m);
     assign_to_dict(dict, "at_fault_collision_rate", log->at_fault_collision_rate);
     assign_to_dict(dict, "episode_length", log->episode_length);
     assign_to_dict(dict, "episode_return", log->episode_return);

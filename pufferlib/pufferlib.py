@@ -24,6 +24,10 @@ def set_buffers(env, buf=None):
         env.terminals = np.zeros(env.num_agents, dtype=bool)
         env.truncations = np.zeros(env.num_agents, dtype=bool)
         env.masks = np.ones(env.num_agents, dtype=bool)
+        env.hard_agents = np.zeros(env.num_agents, dtype=np.float32)
+        env.her_ego_xy = np.zeros((env.num_agents, 2), dtype=np.float32)
+        env.her_ego_heading = np.zeros((env.num_agents, 2), dtype=np.float32)
+        env.her_goal_xy = np.zeros((env.num_agents, 2), dtype=np.float32)
 
         # TODO: Major kerfuffle on inferring action space dtype. This needs some asserts?
         atn_space = pufferlib.spaces.joint_space(env.single_action_space, env.num_agents)
@@ -38,6 +42,18 @@ def set_buffers(env, buf=None):
         env.truncations = buf["truncations"]
         env.masks = buf["masks"]
         env.actions = buf["actions"]
+        if "hard_agents" in buf:
+            env.hard_agents = buf["hard_agents"]
+        else:
+            env.hard_agents = np.zeros(env.num_agents, dtype=np.float32)
+        if "her_ego_xy" in buf:
+            env.her_ego_xy = buf["her_ego_xy"]
+            env.her_ego_heading = buf["her_ego_heading"]
+            env.her_goal_xy = buf["her_goal_xy"]
+        else:
+            env.her_ego_xy = np.zeros((env.num_agents, 2), dtype=np.float32)
+            env.her_ego_heading = np.zeros((env.num_agents, 2), dtype=np.float32)
+            env.her_goal_xy = np.zeros((env.num_agents, 2), dtype=np.float32)
 
 
 class PufferEnv:

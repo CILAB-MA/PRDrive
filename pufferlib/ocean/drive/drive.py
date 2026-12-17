@@ -10,13 +10,45 @@ import math
 from enum import IntEnum
 from pufferlib.ocean.drive import binding
 from pufferlib.ocean.drive.level_sampler import LevelSampler, plr_hypers_for_score
-from pufferlib.ocean.benchmark.structure import FailTracker
+from pufferlib.ocean.benchmark.structure import FailTracker, localized_collision_score
 from multiprocessing import Pool, cpu_count
 from tqdm import tqdm
 import matplotlib.pyplot as plt
 import matplotlib
 
 matplotlib.use("Agg")  # non-interactive backend
+
+
+def _load_resume_plr(env, path, n_workers):
+    """Copy a merged PLR file into this worker.
+
+    Visits and episode counts are split across workers so a later merge
+    adds back to the saved totals. Scores and fail rates are copied as they are.
+    """
+    n_workers = max(1, int(n_workers))
+    with np.load(path) as data:
+        scores = np.asarray(data["scores"], dtype=np.float64)
+        seen = np.asarray(data["seen"], dtype=bool)
+        visits = np.asarray(data["visits"], dtype=np.int64) if "visits" in data.files else None
+        fail = np.asarray(data["fail_ema"], dtype=np.float64) if "fail_ema" in data.files else None
+        coll = np.asarray(data["coll_ema"], dtype=np.float64) if "coll_ema" in data.files else None
+        hit = np.asarray(data["hit_ema"], dtype=np.float64) if "hit_ema" in data.files else None
+        outcome = np.asarray(data["outcome_n"], dtype=np.float64) if "outcome_n" in data.files else None
+    sampler = env.level_sampler
+    if scores.shape[0] != sampler.num_maps or seen.shape[0] != sampler.num_maps:
+        raise ValueError(f"resume PLR has {scores.shape[0]} maps, sampler has {sampler.num_maps}")
+    sampler.scores[:] = scores
+    sampler.seen[:] = seen
+    if visits is not None and visits.shape[0] == sampler.num_maps:
+        sampler.visits[:] = visits // n_workers
+    tracker = getattr(env, "fail_tracker", None)
+    if tracker is None or fail is None or coll is None or hit is None or outcome is None:
+        return
+    width = min(int(fail.shape[1]), tracker.fail_ema.shape[1])
+    tracker.fail_ema[:, :width] = fail[:, :width]
+    tracker.coll_ema[:, :width] = coll[:, :width]
+    tracker.hit_ema[:, :width] = hit[:, :width]
+    tracker.outcome_n[:, :width] = outcome[:, :width] / n_workers
 
 
 class RenderView(IntEnum):
@@ -53,6 +85,9 @@ class Drive(pufferlib.PufferEnv):
         reward_vehicle_collision=-0.5,
         reward_offroad_collision=-0.5,
         reward_goal=1.0,
+        reward_goal_progress=0.0,
+        reward_goal_progress_hard_only=False,  # if True, dense progress only on fail_cars slots
+        reward_goal_progress_gate_collision=False,  # if True, skip progress on vehicle-collision steps
         goal_behavior=0,
         goal_target_distance=10.0,
         goal_radius=2.0,
@@ -90,12 +125,16 @@ class Drive(pufferlib.PufferEnv):
         async_resets=True,
         # PLR args
         map_sampling_strategy="uniform",  # "uniform", "prioritized", or "sequential"
-        map_score="return",  # "return", "max_mc", "learnability", or "learnability_hard"
+        map_score="return",  # "return", "max_mc", "learnability", "learnability_hard", "localized_coll", "racgen"
         plr_temperature=None,  # rank β; None uses the CL4AD preset for map_score
         plr_staleness_coef=None,  # staleness ρ; None uses the CL4AD preset for map_score
         score_aggregate="mean",  # per-vehicle collapse: mean, top, cvar, or lse_beta
+        lse_initial_beta=1.5,  # epoch 0. The default rises from 1.5 toward 50.
+        lse_final_beta=50.0,
         eval_map_log_path=None,  # eval only: save per-map logs (see _dump_map_logs)
         map_id_queue=None,  # optional explicit map ids for eval; C still stops at the agent budget
+        track_car_outcomes=False,  # uniform only: record per-car fail/collision without PLR
+        fail_cars_path=None,  # optional fail_cars.npz for hard-slot agent mask
     ):
         # env
         self.dt = dt
@@ -106,16 +145,36 @@ class Drive(pufferlib.PufferEnv):
         self._explicit_map_id_queue = (
             None if map_id_queue is None else np.ascontiguousarray(map_id_queue, dtype=np.int32)
         )
+        self._hard_slots_by_map = None
+        self.n_hard_cars = 0
+        fail_cars_path = fail_cars_path or os.environ.get("FAIL_CARS_PATH", "") or None
+        if fail_cars_path and os.path.isfile(fail_cars_path):
+            data = np.load(fail_cars_path)
+            slots = {}
+            for copies, slot in zip(data["local_copies"], data["car_slot"]):
+                for mid in copies:
+                    slots.setdefault(int(mid), set()).add(int(slot))
+            self._hard_slots_by_map = slots
+            self.n_hard_cars = int(len(data["car_slot"]))
+            print(f"fail cars mask on  n={self.n_hard_cars} path={fail_cars_path}", flush=True)
 
         # Which map gets loaded next: "uniform" leaves it to C's rand() (unchanged
         # default behavior); "prioritized" hands C a PLR-ordered candidate queue
         # instead (see binding.c: my_shared's map_id_queue).
         self.map_sampling_strategy = map_sampling_strategy
         self.map_score = map_score
-        if map_score not in ("return", "max_mc", "learnability", "learnability_hard"):
+        if map_score not in (
+            "return",
+            "max_mc",
+            "learnability",
+            "learnability_hard",
+            "localized_coll",
+            "racgen",
+        ):
             raise ValueError(
-                "map_score must be 'return', 'max_mc', 'learnability', or "
-                f"'learnability_hard'. Got: {map_score!r}"
+                "map_score must be 'return', 'max_mc', 'learnability', "
+                "'learnability_hard', 'localized_coll', or 'racgen'. "
+                f"Got: {map_score!r}"
             )
         self.plr_temperature, self.plr_staleness_coef = plr_hypers_for_score(
             map_score, temperature=plr_temperature, staleness_coef=plr_staleness_coef
@@ -133,6 +192,8 @@ class Drive(pufferlib.PufferEnv):
                 max_controlled_agents=max_controlled_agents,
                 invert_scores=map_score in ("return", "episode_return"),
                 score_aggregate=score_aggregate,
+                lse_initial_beta=lse_initial_beta,
+                lse_final_beta=lse_final_beta,
             )
             self.fail_tracker = FailTracker(num_maps, max_controlled_agents)
         else:
@@ -153,14 +214,40 @@ class Drive(pufferlib.PufferEnv):
                 self._plr_rewards = []
                 self._plr_values = []
                 self._plr_dones = []
-            elif self.map_score in ("learnability", "learnability_hard"):
+            elif self.map_score in ("learnability", "learnability_hard", "localized_coll"):
                 self._plr_successes = []
                 self._plr_dones = []
                 self._plr_unsafe = []
+            elif self.map_score == "racgen":
+                self._plr_rewards = []
+                self._plr_dones = []
+        self.track_car_outcomes = bool(track_car_outcomes)
+        if self.track_car_outcomes and self.fail_tracker is None:
+            self.fail_tracker = FailTracker(num_maps, max_controlled_agents)
+            self._plr_rewards = []
+            self._plr_dones = []
+        resume_plr = os.environ.get("PUFFER_RESUME_PLR", "")
+        if resume_plr and self.level_sampler is not None:
+            _load_resume_plr(self, resume_plr, os.environ.get("PUFFER_RESUME_WORKERS", "1"))
         self._train_progress = buf.get("train_progress") if isinstance(buf, dict) else None
         self.reward_vehicle_collision = reward_vehicle_collision
         self.reward_offroad_collision = reward_offroad_collision
         self.reward_goal = reward_goal
+        self.reward_goal_progress = float(reward_goal_progress)
+        self.reward_goal_progress_hard_only = bool(reward_goal_progress_hard_only)
+        self.reward_goal_progress_gate_collision = bool(reward_goal_progress_gate_collision)
+        # When hard-only: keep coef here, pass 0 into C, add progress in Python for hard slots.
+        self._goal_progress_coef = float(reward_goal_progress)
+        self._c_reward_goal_progress = (
+            0.0 if self.reward_goal_progress_hard_only else self.reward_goal_progress
+        )
+        self._prev_goal_dist = None
+        if self.reward_goal_progress_hard_only and self._goal_progress_coef != 0.0:
+            print(
+                f"goal progress hard-only on  coef={self._goal_progress_coef}"
+                f" gate_coll={int(self.reward_goal_progress_gate_collision)}",
+                flush=True,
+            )
         self.goal_radius = goal_radius
         self.goal_speed = goal_speed
         self.goal_behavior = goal_behavior
@@ -321,6 +408,7 @@ class Drive(pufferlib.PufferEnv):
             goal_target_distance=self.goal_target_distance,
             max_controlled_agents=self.max_controlled_agents,
         )
+        self._commit_played_maps(map_ids)
 
         self.num_agents = agent_offsets[-1]
         self.agent_offsets = agent_offsets
@@ -343,6 +431,7 @@ class Drive(pufferlib.PufferEnv):
                 reward_vehicle_collision=reward_vehicle_collision,
                 reward_offroad_collision=reward_offroad_collision,
                 reward_goal=reward_goal,
+                reward_goal_progress=self._c_reward_goal_progress,
                 obs_partner_noise_pos=self.obs_partner_noise_pos,
                 obs_partner_noise_speed=self.obs_partner_noise_speed,
                 goal_radius=goal_radius,
@@ -371,6 +460,9 @@ class Drive(pufferlib.PufferEnv):
                 fix_reward=self.fix_rewards,
                 async_resets=self.async_resets,
                 dynamics_model=self._dynamics_model_flag,
+                her_ego_xy=self.her_ego_xy[cur:nxt],
+                her_ego_heading=self.her_ego_heading[cur:nxt],
+                her_goal_xy=self.her_goal_xy[cur:nxt],
             )
             self.env_ids.append(env_id)
 
@@ -392,6 +484,27 @@ class Drive(pufferlib.PufferEnv):
         self.reward_veh_obs_idx = binding.REWARD_COLLISION_IDX
         self.reward_offroad_obs_idx = binding.REWARD_OFFROAD_COLLISION_IDX
         self.reward_goal_obs_idx = binding.REWARD_GOAL_IDX
+        self._refresh_hard_agent_mask()
+
+    def _refresh_hard_agent_mask(self):
+        """Mark agents that match fail_cars.npz (map pool id, controlled slot)."""
+        hard = getattr(self, "hard_agents", None)
+        if hard is None:
+            return
+        hard[:] = 0
+        slots_by_map = self._hard_slots_by_map
+        if not slots_by_map:
+            return
+        for env_idx, map_id in enumerate(self.map_ids):
+            hard_slots = slots_by_map.get(int(map_id))
+            if not hard_slots:
+                continue
+            start = int(self.agent_offsets[env_idx])
+            end = int(self.agent_offsets[env_idx + 1])
+            for slot in hard_slots:
+                idx = start + int(slot)
+                if idx < end:
+                    hard[idx] = 1.0
 
     def reset(self, seed=0):
         binding.vec_reset(self.c_envs, seed)
@@ -413,6 +526,11 @@ class Drive(pufferlib.PufferEnv):
             return None
         return self.level_sampler.sample_queue(self.controllable_counts, batch_size)
 
+    def _commit_played_maps(self, map_ids):
+        if self.level_sampler is None or self._explicit_map_id_queue is not None:
+            return
+        self.level_sampler.commit_played_maps(map_ids)
+
     def recv_train_progress(self):
         """Read the trainer epoch from the shared step buffer."""
         slot = self._train_progress
@@ -423,58 +541,117 @@ class Drive(pufferlib.PufferEnv):
 
     def _report_map_scores_to_sampler(self):
         if self.level_sampler is None:
+            self._track_car_outcomes()
             return {}
         self.recv_train_progress()
         logs = self.get_env_logs()
         map_ids = []
         scores = []
         learn_ready = self._plr_successes is not None and len(self._plr_successes) > 0
-        rollout_ready = self._plr_rewards is not None and len(self._plr_rewards) > 0
+        racgen_ready = (
+            self.map_score == "racgen"
+            and self._plr_rewards is not None
+            and len(self._plr_rewards) > 0
+        )
+        rollout_ready = (
+            not racgen_ready
+            and self._plr_rewards is not None
+            and self._plr_values is not None
+            and len(self._plr_rewards) > 0
+        )
         if learn_ready:
             successes = np.stack(self._plr_successes)
             dones = np.stack(self._plr_dones)
             unsafe = None if self._plr_unsafe is None else np.stack(self._plr_unsafe)
+        elif racgen_ready:
+            rewards = np.stack(self._plr_rewards)
+            dones = np.stack(self._plr_dones)
         elif rollout_ready:
             rewards = np.stack(self._plr_rewards)
             values = np.stack(self._plr_values)
             dones = np.stack(self._plr_dones)
+        copies = {}
+        plain_returns = {}
         for env_idx, log in enumerate(logs):
-            if not log and not rollout_ready and not learn_ready:
+            if not log and not rollout_ready and not learn_ready and not racgen_ready:
                 continue
             map_id = int(self.map_ids[env_idx])
-            if learn_ready or rollout_ready:
+            if learn_ready or rollout_ready or racgen_ready:
                 sl = slice(int(self.agent_offsets[env_idx]), int(self.agent_offsets[env_idx + 1]))
                 if sl.start == sl.stop:
                     continue
-                # Writes LevelSampler.scores[map_id] and returns that buffer value.
-                if learn_ready:
-                    score = self.level_sampler.score(
-                        map_id,
-                        self.map_score,
-                        successes=successes[:, sl],
-                        dones=dones[:, sl],
-                        unsafe=None if unsafe is None else unsafe[:, sl],
-                    )
-                    if self.fail_tracker is not None:
-                        self.fail_tracker.update(
-                            map_id,
-                            successes=successes[:, sl],
-                            dones=dones[:, sl],
-                            unsafe=None if unsafe is None else unsafe[:, sl],
-                        )
-                else:
-                    score = self.level_sampler.score(
-                        map_id, self.map_score, rewards=rewards[:, sl], values=values[:, sl], dones=dones[:, sl]
-                    )
-                    if self.fail_tracker is not None:
-                        self.fail_tracker.update(map_id, rewards=rewards[:, sl], dones=dones[:, sl])
-                map_ids.append(map_id)
-                scores.append(score)
+                copies.setdefault(map_id, []).append(sl)
             elif log:
-                map_ids.append(map_id)
-                scores.append(log["episode_return"])
+                plain_returns.setdefault(map_id, []).append(float(log["episode_return"]))
+        # Copies of one map are pooled per vehicle, then reduced once.
+        for map_id, slices in copies.items():
+            if learn_ready and self.map_score == "localized_coll":
+                if self.fail_tracker is None:
+                    continue
+                repeats = [
+                    {
+                        "successes": successes[:, sl],
+                        "dones": dones[:, sl],
+                        "unsafe": None if unsafe is None else unsafe[:, sl],
+                    }
+                    for sl in slices
+                ]
+                self.fail_tracker.update_repeats(map_id, repeats)
+                score = localized_collision_score(
+                    self.fail_tracker.fail_ema[map_id],
+                    self.fail_tracker.coll_ema[map_id],
+                    self.fail_tracker.outcome_n[map_id],
+                )
+                self.level_sampler.update(map_id, score)
+                score = float(self.level_sampler.scores[map_id])
+            elif racgen_ready:
+                repeats = [(rewards[:, sl], dones[:, sl]) for sl in slices]
+                score = self.level_sampler.score_repeats(map_id, self.map_score, repeats)
+                if self.fail_tracker is not None:
+                    self.fail_tracker.update_repeats(
+                        map_id,
+                        [{"rewards": item[0], "dones": item[1]} for item in repeats],
+                    )
+            elif learn_ready:
+                repeats = [
+                    (
+                        successes[:, sl],
+                        dones[:, sl],
+                        None if unsafe is None else unsafe[:, sl],
+                    )
+                    for sl in slices
+                ]
+                score = self.level_sampler.score_repeats(map_id, self.map_score, repeats)
+                if self.fail_tracker is not None:
+                    self.fail_tracker.update_repeats(
+                        map_id,
+                        [
+                            {"successes": item[0], "dones": item[1], "unsafe": item[2]}
+                            for item in repeats
+                        ],
+                    )
+            else:
+                repeats = [
+                    (rewards[:, sl], values[:, sl], dones[:, sl]) for sl in slices
+                ]
+                score = self.level_sampler.score_repeats(map_id, self.map_score, repeats)
+                if self.fail_tracker is not None:
+                    self.fail_tracker.update_repeats(
+                        map_id,
+                        [
+                            {"rewards": item[0], "dones": item[2]}
+                            for item in repeats
+                        ],
+                    )
+            map_ids.append(map_id)
+            scores.append(score)
+        for map_id, values_for_map in plain_returns.items():
+            self.level_sampler.update(map_id, float(np.mean(values_for_map)))
+            map_ids.append(map_id)
+            scores.append(float(self.level_sampler.scores[map_id]))
         if self._plr_rewards is not None:
             self._plr_rewards.clear()
+        if self._plr_values is not None:
             self._plr_values.clear()
         if self._plr_dones is not None:
             self._plr_dones.clear()
@@ -482,9 +659,6 @@ class Drive(pufferlib.PufferEnv):
             self._plr_successes.clear()
         if self._plr_unsafe is not None:
             self._plr_unsafe.clear()
-        if map_ids and not rollout_ready and not learn_ready:
-            self.level_sampler.update(map_ids, scores)
-            scores = [float(self.level_sampler.scores[map_id]) for map_id in map_ids]
         return {"map_ids": map_ids, "scores": scores}
 
     def note_values(self, values):
@@ -492,15 +666,49 @@ class Drive(pufferlib.PufferEnv):
             return
         self._pending_values = np.asarray(values, dtype=np.float32).reshape(-1)
 
+    def _track_car_outcomes(self):
+        """Blend per-car fail, collision, and hit counts. Sampling stays uniform."""
+        if not self.track_car_outcomes or self.fail_tracker is None:
+            return
+        if self._plr_rewards is None or len(self._plr_rewards) == 0:
+            return
+        rewards = np.stack(self._plr_rewards)
+        dones = np.stack(self._plr_dones)
+        copies = {}
+        for env_idx, map_id in enumerate(self.map_ids):
+            sl = slice(int(self.agent_offsets[env_idx]), int(self.agent_offsets[env_idx + 1]))
+            if sl.start == sl.stop:
+                continue
+            copies.setdefault(int(map_id), []).append(sl)
+        for map_id, slices in copies.items():
+            self.fail_tracker.update_repeats(
+                map_id,
+                [{"rewards": rewards[:, sl], "dones": dones[:, sl]} for sl in slices],
+            )
+        self._plr_rewards.clear()
+        self._plr_dones.clear()
+
     def _record_plr_step(self):
-        if self.level_sampler is None or self.map_score not in (
+        if self.level_sampler is None:
+            if self.track_car_outcomes and self._plr_rewards is not None:
+                dones = np.logical_or(self.terminals, self.truncations)
+                self._plr_rewards.append(np.asarray(self.rewards, dtype=np.float32).copy())
+                self._plr_dones.append(dones.copy())
+            return
+        if self.map_score not in (
             "max_mc",
             "learnability",
             "learnability_hard",
+            "localized_coll",
+            "racgen",
         ):
             return
         dones = np.logical_or(self.terminals, self.truncations)
-        if self.map_score in ("learnability", "learnability_hard"):
+        if self.map_score == "racgen":
+            self._plr_rewards.append(np.asarray(self.rewards, dtype=np.float32).copy())
+            self._plr_dones.append(dones.copy())
+            return
+        if self.map_score in ("learnability", "learnability_hard", "localized_coll"):
             rewards = np.asarray(self.rewards)
             self._plr_successes.append((rewards > 0).astype(np.float32).copy())
             self._plr_dones.append(dones.copy())
@@ -545,6 +753,7 @@ class Drive(pufferlib.PufferEnv):
             map_dir=self.map_dir,
             max_controlled_agents=self.max_controlled_agents,
         )
+        self._commit_played_maps(map_ids)
         self.agent_offsets = agent_offsets
         self.map_ids = map_ids
         self.num_envs = num_envs
@@ -564,6 +773,7 @@ class Drive(pufferlib.PufferEnv):
                 reward_vehicle_collision=self.reward_vehicle_collision,
                 reward_offroad_collision=self.reward_offroad_collision,
                 reward_goal=self.reward_goal,
+                reward_goal_progress=self._c_reward_goal_progress,
                 goal_radius=self.goal_radius,
                 goal_behavior=self.goal_behavior,
                 goal_target_distance=self.goal_target_distance,
@@ -592,20 +802,64 @@ class Drive(pufferlib.PufferEnv):
                 obs_partner_noise_pos=self.obs_partner_noise_pos,
                 obs_partner_noise_speed=self.obs_partner_noise_speed,
                 async_resets=int(self.async_resets),
+                her_ego_xy=self.her_ego_xy[cur:nxt],
+                her_ego_heading=self.her_ego_heading[cur:nxt],
+                her_goal_xy=self.her_goal_xy[cur:nxt],
             )
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
         self._resample_count += 1
+        self._refresh_hard_agent_mask()
+        self._prev_goal_dist = None
 
         binding.vec_reset(self.c_envs, resample_seed)
         self.truncations[:] = 1
         self.terminals[:] = 1
+
+    def _maybe_add_hard_goal_progress(self):
+        """Dense goal-progress for fail_cars slots only (C progress disabled)."""
+        if not self.reward_goal_progress_hard_only:
+            return
+        coef = self._goal_progress_coef
+        if coef == 0.0:
+            return
+        hard = getattr(self, "hard_agents", None)
+        if hard is None or self._hard_slots_by_map is None:
+            return
+        ego = np.asarray(self.her_ego_xy, dtype=np.float64).reshape(-1, 2)
+        goal = np.asarray(self.her_goal_xy, dtype=np.float64).reshape(-1, 2)
+        dist = np.sqrt(np.sum((ego - goal) ** 2, axis=1)).astype(np.float32)
+        n = dist.shape[0]
+        if self._prev_goal_dist is None or self._prev_goal_dist.shape[0] != n:
+            self._prev_goal_dist = dist.copy()
+            return
+        prev = self._prev_goal_dist
+        valid = np.isfinite(prev)
+        delta = prev - dist
+        lim = abs(coef) * 5.0
+        r = np.clip(delta * coef, -lim, lim).astype(np.float32)
+        mask = (np.asarray(hard).ravel() > 0.5) & valid
+        if self.reward_goal_progress_gate_collision:
+            # obs[9] = vehicle collision_state this step (drive.h)
+            obs = np.asarray(self.observations)
+            ego = obs.reshape(n, -1)[:, 9]
+            mask = mask & (ego < 0.5)
+        if mask.any():
+            self.rewards.ravel()[mask] += r[mask]
+        done = (np.asarray(self.terminals).ravel() > 0.5) | (
+            np.asarray(self.truncations).ravel() > 0.5
+        )
+        self._prev_goal_dist = dist
+        if done.any():
+            self._prev_goal_dist = self._prev_goal_dist.copy()
+            self._prev_goal_dist[done] = np.nan
 
     def step(self, actions, per_env_logs=False):
         self.terminals[:] = 0
         self.truncations[:] = 0
         self.actions[:] = actions
         binding.vec_step(self.c_envs)
+        self._maybe_add_hard_goal_progress()
         self._record_plr_step()
 
         self.tick += 1
@@ -635,7 +889,24 @@ class Drive(pufferlib.PufferEnv):
     def _plr_worker_snapshot(self):
         """Full sampler state for the trainer to merge across Multiprocessing workers."""
         sampler = getattr(self, "level_sampler", None)
-        if sampler is None or not sampler.seen.any():
+        tracker = getattr(self, "fail_tracker", None)
+        if sampler is None:
+            if not getattr(self, "track_car_outcomes", False) or tracker is None:
+                return None
+            if not np.any(tracker.outcome_n > 0):
+                return None
+            visits = tracker.outcome_n.sum(axis=1).astype(np.int64)
+            return {
+                "_plr_worker": int(os.getpid()),
+                "_plr_scores": np.zeros(self.num_maps, dtype=np.float64),
+                "_plr_seen": visits > 0,
+                "_plr_visits": visits,
+                "_plr_fail_ema": np.asarray(tracker.fail_ema, dtype=np.float32).copy(),
+                "_plr_coll_ema": np.asarray(tracker.coll_ema, dtype=np.float32).copy(),
+                "_plr_hit_ema": np.asarray(tracker.hit_ema, dtype=np.float32).copy(),
+                "_plr_outcome_n": np.asarray(tracker.outcome_n, dtype=np.float32).copy(),
+            }
+        if not sampler.seen.any():
             return None
         snapshot = {
             "_plr_worker": int(os.getpid()),
@@ -646,6 +917,8 @@ class Drive(pufferlib.PufferEnv):
             "_plr_score_aggregate": str(sampler.score_aggregate),
             "_plr_score_transform": str(sampler.score_transform),
             "_plr_invert_scores": bool(sampler.invert_scores),
+            "_plr_visits": np.asarray(sampler.visits, dtype=np.int64).copy(),
+            "_plr_sample_weights": np.asarray(sampler.sample_weights(), dtype=np.float64).copy(),
         }
         tracker = getattr(self, "fail_tracker", None)
         if tracker is not None:
