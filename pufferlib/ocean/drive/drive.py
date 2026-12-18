@@ -86,6 +86,8 @@ class Drive(pufferlib.PufferEnv):
         reward_offroad_collision=-0.5,
         reward_goal=1.0,
         reward_goal_progress=0.0,
+        reward_route_progress=0.0,
+        early_collision_end=-1,
         reward_goal_progress_hard_only=False,  # if True, dense progress only on fail_cars slots
         reward_goal_progress_gate_collision=False,  # if True, skip progress on vehicle-collision steps
         goal_behavior=0,
@@ -145,13 +147,46 @@ class Drive(pufferlib.PufferEnv):
         self._explicit_map_id_queue = (
             None if map_id_queue is None else np.ascontiguousarray(map_id_queue, dtype=np.int32)
         )
+        self._excluded_masks = {}
+        exclusion_file = os.getenv("DRIVE_EXCLUSIONS")
+        manifest = os.path.join(map_dir, "drive_manifest.json")
+        self._prepared = os.path.isfile(manifest)
+        if self._prepared:
+            if exclusion_file:
+                raise ValueError("Unset DRIVE_EXCLUSIONS for a prepared dataset")
+            with open(manifest) as src:
+                prepared = json.load(src)
+            cfg = prepared["settings"]
+            if (num_maps != prepared["num_maps"] or init_steps != 0 or
+                    control_mode != "control_agents" or init_mode != "create_all_valid" or
+                    goal_behavior != 0 or dynamics_model != cfg["dynamics_model"] or
+                    episode_length != cfg["episode_length"] or dt != cfg["dt"] or
+                    goal_radius != cfg["goal_radius"] or early_collision_end != cfg["early_collision_end"]):
+                raise ValueError(f"Training settings must match {manifest}: {cfg}, "
+                                 f"num_maps={prepared['num_maps']}, control_agents, create_all_valid, init_steps=0")
+            self._excluded_masks = {int(k): v for k,v in prepared["masks"].items()}
+        elif exclusion_file:
+            if not (dynamics_model == "delta_local" and episode_length == 110 and
+                    dt == 0.1 and goal_radius == 2.5 and init_steps == 0 and early_collision_end == 5):
+                raise ValueError("10K exclusion settings do not match delta_local training")
+            with open(exclusion_file) as src:
+                exclusion = json.load(src)
+            if os.path.realpath(map_dir) != exclusion["map_dir"] or num_maps != exclusion["num_maps"]:
+                raise ValueError("Exclusion file does not match the training pool")
+            self._excluded_masks = {int(k): v for k, v in exclusion["masks"].items()}
         self._hard_slots_by_map = None
         self.n_hard_cars = 0
         fail_cars_path = fail_cars_path or os.environ.get("FAIL_CARS_PATH", "") or None
-        if fail_cars_path and os.path.isfile(fail_cars_path):
+        if self._prepared:
+            self._hard_slots_by_map = {int(k): set(v) for k,v in prepared["tracked"].items()}
+            self.n_hard_cars = prepared["tracked_agents"]
+        elif fail_cars_path and os.path.isfile(fail_cars_path):
             data = np.load(fail_cars_path)
             slots = {}
-            for copies, slot in zip(data["local_copies"], data["car_slot"]):
+            # The original pool has no replicated local IDs.
+            ids = (data["original_map_id"][:, None] if os.getenv("DRIVE_METRICS_ONLY") == "1"
+                   else data["local_copies"])
+            for copies, slot in zip(ids, data["car_slot"]):
                 for mid in copies:
                     slots.setdefault(int(mid), set()).add(int(slot))
             self._hard_slots_by_map = slots
@@ -291,6 +326,10 @@ class Drive(pufferlib.PufferEnv):
         self.single_observation_space = gymnasium.spaces.Box(low=-1, high=1, shape=(self.num_obs,), dtype=np.float32)
 
         self.init_steps = init_steps
+        if not -1 <= early_collision_end <= 90:
+            raise ValueError("early_collision_end must be -1 (disabled) or 0..90")
+        self.early_steps = int(early_collision_end) + 1
+        self.reward_route_progress = float(reward_route_progress)
         self.init_mode_str = init_mode
         self.control_mode_str = control_mode
         self.sdc_controller_str = sdc_controller
@@ -396,6 +435,8 @@ class Drive(pufferlib.PufferEnv):
             seed=seed,
             map_dir=map_dir,
             map_id_queue=map_id_queue,
+            excluded_masks=self._excluded_masks, check_reachability=bool(os.getenv("DRIVE_EXCLUSIONS")),
+            early_steps=self.early_steps,
             num_agents=num_agents,
             num_maps=num_maps,
             init_mode=self.init_mode,
@@ -416,9 +457,11 @@ class Drive(pufferlib.PufferEnv):
         self.num_envs = num_envs
         super().__init__(buf=buf)
         self.env_ids = []
+        self.original_slots = []
         for i in range(num_envs):
             cur = agent_offsets[i]
             nxt = agent_offsets[i + 1]
+            self.original_slots.append([])
             env_id = binding.env_init(
                 self.observations[cur:nxt],
                 self.actions[cur:nxt],
@@ -445,6 +488,11 @@ class Drive(pufferlib.PufferEnv):
                 termination_mode=(int(self.termination_mode) if self.termination_mode is not None else 0),
                 map_id=map_ids[i],
                 max_agents=nxt - cur,
+                early_steps=self.early_steps,
+                reward_route_progress=self.reward_route_progress,
+                original_slots=self.original_slots[-1],
+                excluded_masks=self._excluded_masks, check_reachability=bool(os.getenv("DRIVE_EXCLUSIONS")),
+                failed_slots=(self._hard_slots_by_map or {}).get(int(map_ids[i]), set()),
                 ini_file=self.ini_file_path,
                 init_steps=init_steps,
                 init_mode=self.init_mode,
@@ -492,6 +540,8 @@ class Drive(pufferlib.PufferEnv):
         if hard is None:
             return
         hard[:] = 0
+        if self._prepared or os.getenv("DRIVE_METRICS_ONLY") == "1":
+            return
         slots_by_map = self._hard_slots_by_map
         if not slots_by_map:
             return
@@ -501,10 +551,10 @@ class Drive(pufferlib.PufferEnv):
                 continue
             start = int(self.agent_offsets[env_idx])
             end = int(self.agent_offsets[env_idx + 1])
-            for slot in hard_slots:
-                idx = start + int(slot)
-                if idx < end:
-                    hard[idx] = 1.0
+            slots = self.original_slots[env_idx]
+            if len(slots) != end - start:
+                raise RuntimeError("Drive slot count mismatch. Rebuild the native binding.")
+            hard[start:end] = [slot in hard_slots for slot in slots]
 
     def reset(self, seed=0):
         binding.vec_reset(self.c_envs, seed)
@@ -710,9 +760,11 @@ class Drive(pufferlib.PufferEnv):
             return
         if self.map_score in ("learnability", "learnability_hard", "localized_coll"):
             rewards = np.asarray(self.rewards)
-            self._plr_successes.append((rewards > 0).astype(np.float32).copy())
+            # Dense route deltas must not count as goal or collision events.
+            threshold = abs(self.reward_route_progress)
+            self._plr_successes.append((rewards > threshold).astype(np.float32).copy())
             self._plr_dones.append(dones.copy())
-            self._plr_unsafe.append((rewards < 0).astype(np.float32).copy())
+            self._plr_unsafe.append((rewards < -threshold).astype(np.float32).copy())
             return
         if self._plr_value_buf is not None:
             values = np.asarray(self._plr_value_buf, dtype=np.float32).reshape(-1)
@@ -739,6 +791,8 @@ class Drive(pufferlib.PufferEnv):
         agent_offsets, map_ids, num_envs = binding.shared(
             seed=resample_seed,
             map_id_queue=map_id_queue,
+            excluded_masks=self._excluded_masks, check_reachability=bool(os.getenv("DRIVE_EXCLUSIONS")),
+            early_steps=self.early_steps,
             num_agents=self.num_agents,
             num_maps=self.num_maps,
             init_mode=self.init_mode,
@@ -758,9 +812,11 @@ class Drive(pufferlib.PufferEnv):
         self.map_ids = map_ids
         self.num_envs = num_envs
         self.env_ids = []
+        self.original_slots = []
         for i in range(num_envs):
             cur = agent_offsets[i]
             nxt = agent_offsets[i + 1]
+            self.original_slots.append([])
             env_id = binding.env_init(
                 self.observations[cur:nxt],
                 self.actions[cur:nxt],
@@ -784,6 +840,11 @@ class Drive(pufferlib.PufferEnv):
                 episode_length=(int(self.episode_length) if self.episode_length is not None else None),
                 map_id=map_ids[i],
                 max_agents=nxt - cur,
+                early_steps=self.early_steps,
+                reward_route_progress=self.reward_route_progress,
+                original_slots=self.original_slots[-1],
+                excluded_masks=self._excluded_masks, check_reachability=bool(os.getenv("DRIVE_EXCLUSIONS")),
+                failed_slots=(self._hard_slots_by_map or {}).get(int(map_ids[i]), set()),
                 ini_file=self.ini_file_path,
                 init_steps=self.init_steps,
                 init_mode=self.init_mode,
@@ -1616,7 +1677,9 @@ def _process_single_map(args):
     """Worker function to process a single map file"""
     i, map_path, binary_path = args
     try:
-        load_map(str(map_path), i, str(binary_path))
+        temp = binary_path.with_suffix(".bin.tmp")
+        load_map(str(map_path), i, str(temp))
+        temp.replace(binary_path)
         return (i, map_path.name, True, None)
     except Exception as e:
         return (i, map_path.name, False, str(e))
@@ -1628,6 +1691,7 @@ def process_all_maps(
     num_workers=None,
     output_dir=None,
     index_offset=0,
+    require_complete=False,
 ):
     """Process all maps and save them as binaries using multiprocessing
 
@@ -1660,10 +1724,12 @@ def process_all_maps(
 
     json_files = sorted(data_dir.glob("*.json"))
     if not json_files:
+        if require_complete:
+            raise ValueError(f"No JSON files in {data_dir}")
         print(f"No JSON files in {data_dir}")
         return 0
 
-    n = min(len(json_files), max_maps)
+    n = min(len(json_files), max_maps) if max_maps is not None else len(json_files)
     print(
         f"Processing {n}/{len(json_files)} maps from {data_dir} -> {binary_dir} "
         f"(offset={index_offset}, {num_workers} workers)"
@@ -1698,6 +1764,8 @@ def process_all_maps(
         for i, name, success, error in results:
             if not success:
                 print(f"  {name}: {error}")
+        if require_complete:
+            raise RuntimeError("Incomplete conversion. Check the reported maps.")
     return n
 
 
@@ -1766,28 +1834,39 @@ if __name__ == "__main__":
         default="resources/drive/binaries",
         help="Root for binaries; writes {output_root}/{subdir}/map_XXX.bin",
     )
-    parser.add_argument("--max-maps", type=int, default=50_000)
+    parser.add_argument("--max-maps", type=int, help="Default: all maps")
     parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument("--binary-dir", type=Path, help="Prepare existing Drive binaries")
+    parser.add_argument("--clean-dir", type=Path, help="New output folder, defaults to a clean/ subfolder")
+    parser.add_argument("--convert-only", action="store_true")
+    parser.add_argument("--failed-csv", help="Metrics only: scenario_id,entity_id")
+    parser.add_argument("--exclude-csv", help="Explicitly excluded scenario_id,entity_id pairs")
+    parser.add_argument("--early-collision-end", type=int, default=5)
+    parser.add_argument("--episode-length", type=int, default=110)
+    parser.add_argument("--goal-radius", type=float, default=2.5)
+    parser.add_argument("--dt", type=float, default=0.1)
+    parser.add_argument("--dynamics-model", choices=["delta_local", "classic", "jerk"], default="delta_local")
     cli = parser.parse_args()
+    from pufferlib.ocean.drive.dataset_prepare import prepare
 
-    if cli.data_root:
-        root = Path(cli.data_root)
-        subdirs = sorted(p for p in root.iterdir() if p.is_dir())
-        if not subdirs:
-            raise SystemExit(f"No subdirectories under {root}")
-        for sub in subdirs:
-            process_all_maps(
-                data_folder=str(sub),
-                max_maps=cli.max_maps,
-                num_workers=cli.num_workers,
-                output_dir=str(Path(cli.output_root) / sub.name),
-            )
+    if cli.max_maps is not None and cli.max_maps < 1:
+        parser.error("--max-maps must be positive")
+    if cli.binary_dir:
+        if cli.data_root or cli.data_folder or cli.convert_only:
+            parser.error("--binary-dir accepts existing maps only")
+        prepare(cli.binary_dir, cli.clean_dir or cli.binary_dir / "clean", cli, cli.max_maps)
     else:
-        folder = cli.data_folder or "data/processed/training"
-        name = Path(folder).name
-        process_all_maps(
-            data_folder=folder,
-            max_maps=cli.max_maps,
-            num_workers=cli.num_workers,
-            output_dir=str(Path(cli.output_root) / name),
-        )
+        folders = (sorted(p for p in Path(cli.data_root).iterdir() if p.is_dir())
+                   if cli.data_root else [Path(cli.data_folder or "data/processed/training")])
+        if not folders:
+            parser.error("No input folders")
+        for folder in folders:
+            raw = Path(cli.output_root) / folder.name
+            dest = (cli.clean_dir / folder.name if cli.data_root and cli.clean_dir else
+                    cli.clean_dir or raw / "clean")
+            if not cli.convert_only and any(raw.glob("map_*.bin")):
+                parser.error(f"{raw} already has binaries. Use --binary-dir or a new --output-root")
+            count = process_all_maps(str(folder), cli.max_maps, cli.num_workers,
+                                     str(raw), require_complete=not cli.convert_only)
+            if not cli.convert_only:
+                prepare(raw, dest, cli, count)

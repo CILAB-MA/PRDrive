@@ -70,6 +70,7 @@ ADVANTAGE_CUDA = shutil.which("nvcc") is not None
 class PuffeRL:
     def __init__(self, config, vecenv, policy, logger=None, full_args=None):
         self.full_args = full_args
+        self.route_threshold = abs(float((full_args or {}).get("env", {}).get("reward_route_progress", 0.0)))
         # Backend perf optimization
         torch.set_float32_matmul_precision("high")
         torch.backends.cudnn.deterministic = config["torch_deterministic"]
@@ -155,7 +156,7 @@ class PuffeRL:
         # Track fail_cars.npz hard slots in priority sampling (FAIL_CARS_PATH / data_dir).
         self.hard_seg = None
         self._hard_stats = None
-        fail_cars_path = os.environ.get("FAIL_CARS_PATH", "") or ""
+        fail_cars_path = (full_args or {}).get("env", {}).get("fail_cars_path") or os.getenv("FAIL_CARS_PATH", "")
         if not fail_cars_path:
             cand = os.path.join(str(config.get("data_dir", "")), "fail_cars.npz")
             if os.path.isfile(cand):
@@ -192,7 +193,8 @@ class PuffeRL:
         self.hard_ent_mult = float(os.environ.get("PUFFER_HARD_ENT_MULT", "1") or "1")
         if self.hard_ent_mult < 1.0:
             raise ValueError(f"PUFFER_HARD_ENT_MULT must be >= 1, got {self.hard_ent_mult}")
-        if fail_cars_path and os.path.isfile(fail_cars_path):
+        prepared = getattr(getattr(vecenv, "driver_env", None), "_prepared", False)
+        if not prepared and os.getenv("DRIVE_METRICS_ONLY") != "1" and fail_cars_path and os.path.isfile(fail_cars_path):
             self.hard_seg = torch.zeros(segments, device=device)
             data = np.load(fail_cars_path)
             self.n_hard_cars = int(len(data["car_slot"]))
@@ -243,6 +245,8 @@ class PuffeRL:
             "yes",
             "on",
         )
+        if prepared:
+            self.sil_hard_only = False
         # Prefer sparse goal successes (r>=tau) when filling the buffer.
         self.sil_goal_only = str(os.environ.get("PUFFER_SIL_GOAL_ONLY", "1") or "1").lower() in (
             "1",
@@ -502,7 +506,7 @@ class PuffeRL:
             & (ego.abs().amax(dim=-1) < self.her_pose_limit)
             & (heading.norm(dim=-1) > 0.1)
         )
-        seg_success = (rewards > 0).any(dim=1)
+        seg_success = (rewards > self.route_threshold).any(dim=1)
         failed = ~seg_success
         if self.her_hard_only and self.hard_seg is not None:
             failed = failed & (self.hard_seg > 0)
@@ -1026,8 +1030,8 @@ class PuffeRL:
                 boost = torch.exp(2.0 * self.clean_kappa * (0.5 - c_bar) * (c - c_bar))
                 prio_weights = base_weights * boost
             # Goal hit / collision signal in this segment (r>0 success, r<0 failure).
-            seg_success = (self.rewards > 0).any(dim=1)
-            seg_fail = (self.rewards < 0).any(dim=1)
+            seg_success = (self.rewards > self.route_threshold).any(dim=1)
+            seg_fail = (self.rewards < -self.route_threshold).any(dim=1)
             seg_outcome = seg_success | seg_fail
             hard_boost_mask = None
             if self.hard_car_boost > 1.0 and self.hard_seg is not None:
@@ -1575,10 +1579,16 @@ class PuffeRL:
 
     def mean_and_log(self):
         config = self.config
+        failed_counts = self.stats.get("failed/n", [])
         for k in list(self.stats.keys()):
             v = self.stats[k]
             try:
-                v = np.mean(v)
+                if k == "failed/n":
+                    v = np.sum(v)
+                elif k.startswith("failed/"):
+                    v = np.average(v, weights=failed_counts)
+                else:
+                    v = np.mean(v)
             except:
                 del self.stats[k]
 
@@ -1601,7 +1611,7 @@ class PuffeRL:
             "epoch": int(dist_sum(self.epoch, device)),
             "learning_rate": self.optimizer.param_groups[0]["lr"],
             "ent_coef": ent_coef,
-            **{f"environment/{k}": v for k, v in self.stats.items()},
+            **{(k if k.startswith("failed/") else f"environment/{k}"): v for k, v in self.stats.items()},
             **{f"losses/{k}": v for k, v in self.losses.items()},
             **{f"performance/{k}": v["elapsed"] for k, v in self.profile},
             "data/anchor_entropy": self.data.get("data/anchor_entropy", 0),
@@ -2131,6 +2141,11 @@ def _resume_trainer(pufferl, state_path):
 
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
+    if env_name == "puffer_drive" and args["train"].get("seed") is not None:
+        seed = int(args["train"]["seed"])
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
 
     # Assume TorchRun DDP is used if LOCAL_RANK is set
     if "LOCAL_RANK" in os.environ:
@@ -2150,6 +2165,15 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         args["env"]["uses_memory"] = True
         args["env"]["memory_size"] = args["train"]["rollout_horizon"]
 
+    prepared = env_name == "puffer_drive" and os.path.isfile(
+        os.path.join(args["env"]["map_dir"], "drive_manifest.json")
+    )
+    if env_name == "puffer_drive" and not prepared and not args["env"].get("fail_cars_path"):
+        path = os.getenv("FAIL_CARS_PATH") or os.path.join(args["train"]["data_dir"], "fail_cars.npz")
+        if os.path.isfile(path):
+            args["env"]["fail_cars_path"] = path
+        elif os.getenv("FAIL_CARS_PATH"):
+            raise FileNotFoundError(path)
     vecenv = vecenv or load_env(env_name, args)
     policy = policy or load_policy(args, vecenv, env_name)
 

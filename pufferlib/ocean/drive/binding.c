@@ -1,6 +1,9 @@
+#include <Python.h>
 #include "drive.h"
 #define Env Drive
 #define MY_SHARED
+#define MY_COHORT_LOG
+static void cohort_log(PyObject *, Drive **, int);
 #define MY_PUT
 #include "../env_binding.h"
 
@@ -65,6 +68,15 @@ static int my_put(Env *env, PyObject *args, PyObject *kwargs) {
     }
     env->terminals = PyArray_DATA(terminals);
     return 0;
+}
+
+static unsigned int excluded_mask(PyObject *kwargs, int map_id) {
+    PyObject *masks = PyDict_GetItemString(kwargs, "excluded_masks");
+    if (!masks || !PyDict_Check(masks)) return 0;
+    PyObject *key = PyLong_FromLong(map_id);
+    PyObject *value = PyDict_GetItem(masks, key);
+    Py_DECREF(key);
+    return value ? (unsigned int)PyLong_AsUnsignedLongMask(value) : 0;
 }
 
 static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
@@ -158,6 +170,8 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         env->non_sdc_controller = non_sdc_controller;
         env->non_vehicle_controller = non_vehicle_controller;
         env->init_steps = init_steps;
+        if (PyDict_GetItemString(kwargs, "early_steps"))
+            env->early_steps = unpack(kwargs, "early_steps");
         env->goal_behavior = goal_behavior;
         env->goal_target_distance = goal_target_distance;
         env->max_controlled_agents = max_controlled_agents;
@@ -165,6 +179,8 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         env->entities = load_map_binary(map_file, env);
 
         // Count the number of controllable agents in map
+        env->check_reachability = PyDict_GetItemString(kwargs, "check_reachability") == Py_True;
+        env->excluded_slots = excluded_mask(kwargs, map_id);
         set_active_agents(env);
 
         // Skip map if it doesn't contain any controllable agents
@@ -333,6 +349,8 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->num_agents = max_agents;
     env->map_name = strdup(map_file);
     env->init_steps = init_steps;
+    if (PyDict_GetItemString(kwargs, "early_steps"))
+        env->early_steps = unpack(kwargs, "early_steps");
     env->timestep = init_steps;
     env->async_resets = conf.async_resets;
     env->her_ego_xy = NULL;
@@ -368,7 +386,21 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
             *her_ptrs[hi] = (float *)PyArray_DATA(arr);
         }
     }
+    if (PyDict_GetItemString(kwargs, "reward_route_progress"))
+        env->reward_route_progress = unpack(kwargs, "reward_route_progress");
+    env->excluded_slots = excluded_mask(kwargs, map_id);
+    env->check_reachability = PyDict_GetItemString(kwargs, "check_reachability") == Py_True;
     init(env);
+    PyObject *slots = PyDict_GetItemString(kwargs, "original_slots");
+    PyObject *failed = PyDict_GetItemString(kwargs, "failed_slots");
+    if (slots && PyList_Check(slots) && failed && PySet_Check(failed)) {
+        for (int i = 0; i < env->active_agent_count; i++) {
+            PyObject *slot = PyLong_FromLong(env->original_slot[i]);
+            env->failed_slot[i] = PySet_Contains(failed, slot) == 1;
+            PyList_Append(slots, slot);
+            Py_DECREF(slot);
+        }
+    }
     return 0;
 }
 
@@ -405,4 +437,31 @@ static int my_log(PyObject *dict, Log *log) {
     //  assign_to_dict(dict, "speed_at_goal", log->speed_at_goal);
     //   assign_to_dict(dict, "avg_displacement_error", log->avg_displacement_error);
     return 0;
+}
+
+static void cohort_log(PyObject *dict, Drive **envs, int count) {
+    Log total = {0};
+    int fields = sizeof(Log) / sizeof(float);
+    for (int i = 0; i < count; i++) {
+        Log *src = &envs[i]->failed_log;
+        for (int j = 0; j < fields; j++)
+            ((float *)&total)[j] += ((float *)src)[j];
+        *src = (Log){0};
+    }
+    float n = total.n;
+    if (!n) return;
+    for (int j = 0; j < fields; j++) ((float *)&total)[j] /= n;
+    total.n = n;
+    if (total.goals_sampled_this_episode)
+        total.completion_rate = total.goals_reached_this_episode / total.goals_sampled_this_episode;
+    PyObject *metrics = PyDict_New();
+    my_log(metrics, &total);
+    PyObject *key, *value;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(metrics, &pos, &key, &value)) {
+        PyObject *name = PyUnicode_FromFormat("failed/%U", key);
+        PyDict_SetItem(dict, name, value);
+        Py_DECREF(name);
+    }
+    Py_DECREF(metrics);
 }
