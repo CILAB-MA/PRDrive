@@ -33,6 +33,8 @@ class RegMode(IntEnum):
 
 
 DYNAMICS_MODEL_MAP = {"classic": 0, "jerk": 1, "delta_local": 2}
+# Steps stored per agent in map binaries. 91 = WOMD (9.1 s at 10 Hz); longer for e.g. full nuPlan scenes.
+DEFAULT_TRAJECTORY_LENGTH = 91
 CONTROLLER_MAP = {
     "static": 0,
     "policy": 1,
@@ -890,17 +892,16 @@ class Drive(pufferlib.PufferEnv):
         return [s.rstrip("\x00") for s in binding.vec_get_scenario_ids(self.c_envs)]
 
 
-def infer_human_actions(obj):
+def infer_human_actions(obj, trajectory_length=DEFAULT_TRAJECTORY_LENGTH):
     """Infer expert actions using inverse bicycle model and delta-local displacements.
 
     Returns:
         (expert_acceleration, expert_steering,
          expert_delta_x, expert_delta_y, expert_delta_yaw)
-        Each is a list of length trajectory_length (91).
+        Each is a list of length trajectory_length (default 91).
         -1.0 is the placeholder for invalid timesteps (accel/steering).
         0.0 is used for invalid delta timesteps.
     """
-    trajectory_length = 91
 
     expert_acceleration = []
     expert_steering = []
@@ -1071,9 +1072,11 @@ def simplify_polyline(geometry, polyline_reduction_threshold, max_segment_length
     return [geometry[i] for i in range(num_points) if not skip[i]]
 
 
-def save_map_binary(map_data, output_file, unique_map_id):
-    trajectory_length = 91
-    """Saves map data in a binary format readable by C"""
+def save_map_binary(map_data, output_file, unique_map_id, trajectory_length=DEFAULT_TRAJECTORY_LENGTH):
+    """Saves map data in a binary format readable by C.
+
+    trajectory_length: steps written per agent (padded or cut). The C side reads it from the file.
+    """
     with open(output_file, "wb") as f:
         # Get metadata
         metadata = map_data.get("metadata", {})
@@ -1154,7 +1157,7 @@ def save_map_binary(map_data, output_file, unique_map_id):
 
             # Infer and write human actions
             if obj_type in [1, 2, 3]:
-                human_accel, human_steering, human_dx, human_dy, human_dyaw = infer_human_actions(obj)
+                human_accel, human_steering, human_dx, human_dy, human_dyaw = infer_human_actions(obj, trajectory_length)
                 f.write(struct.pack(f"{trajectory_length}f", *human_accel))
                 f.write(struct.pack(f"{trajectory_length}f", *human_steering))
                 f.write(struct.pack(f"{trajectory_length}f", *human_dx))
@@ -1233,7 +1236,7 @@ def _collect_stats_single_map(args):
         with open(map_path, "r") as f:
             map_data = json.load(f)
         for obj in map_data.get("objects", []):
-            _, _, dx, dy, dyaw = infer_human_actions(obj)
+            _, _, dx, dy, dyaw = infer_human_actions(obj, trajectory_length)
             dx_vals.extend([v for v in dx if v != 0.0])
             dy_vals.extend([v for v in dy if v != 0.0])
             dyaw_vals.extend([v for v in dyaw if v != 0.0])
@@ -1315,20 +1318,20 @@ def analyze_action_space(
         print(f"  dyaw outside ±{bounds}: {n_outliers:,} / {len(arr):,} ({100 * n_outliers / len(arr):.2f}%)")
 
 
-def load_map(map_name, unique_map_id, binary_output=None):
+def load_map(map_name, unique_map_id, binary_output=None, trajectory_length=DEFAULT_TRAJECTORY_LENGTH):
     """Loads a JSON map and optionally saves it as binary"""
     with open(map_name, "r") as f:
         map_data = json.load(f)
 
     if binary_output:
-        save_map_binary(map_data, binary_output, unique_map_id)
+        save_map_binary(map_data, binary_output, unique_map_id, trajectory_length)
 
 
 def _process_single_map(args):
     """Worker function to process a single map file"""
-    i, map_path, binary_path = args
+    i, map_path, binary_path, trajectory_length = args
     try:
-        load_map(str(map_path), i, str(binary_path))
+        load_map(str(map_path), i, str(binary_path), trajectory_length)
         return (i, map_path.name, True, None)
     except Exception as e:
         return (i, map_path.name, False, str(e))
@@ -1340,6 +1343,7 @@ def process_all_maps(
     num_workers=None,
     output_dir=None,
     index_offset=0,
+    trajectory_length=DEFAULT_TRAJECTORY_LENGTH,
 ):
     """Process all maps and save them as binaries using multiprocessing
 
@@ -1352,6 +1356,8 @@ def process_all_maps(
         index_offset: Added to the per-folder index so several folders can share
             one output directory. Names match the C loader's ``map_%03d.bin``
             (minimum 3 digits: ``map_000.bin``, ``map_1000.bin``).
+        trajectory_length: Steps written per agent (default 91 = WOMD). Use e.g. 201 for
+            full-length nuPlan scenes, and evaluate them with a matching number of sim steps.
 
     Returns:
         Number of JSON files considered (for chaining ``index_offset``).
@@ -1378,7 +1384,7 @@ def process_all_maps(
     n = min(len(json_files), max_maps)
     print(
         f"Processing {n}/{len(json_files)} maps from {data_dir} -> {binary_dir} "
-        f"(offset={index_offset}, {num_workers} workers)"
+        f"(offset={index_offset}, {num_workers} workers, trajectory_length={trajectory_length})"
     )
 
     tasks = []
@@ -1390,7 +1396,7 @@ def process_all_maps(
         if binary_path.is_file() and binary_path.stat().st_size > 0:
             skipped += 1
             continue
-        tasks.append((i, map_path, binary_path))
+        tasks.append((i, map_path, binary_path, trajectory_length))
     print(f"  skip existing={skipped}  remaining={len(tasks)}")
     if not tasks:
         print(f"Done {dataset_name}: nothing to do -> {binary_dir}")
@@ -1480,6 +1486,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--max-maps", type=int, default=50_000)
     parser.add_argument("--num-workers", type=int, default=None)
+    parser.add_argument(
+        "--trajectory-length",
+        type=int,
+        default=DEFAULT_TRAJECTORY_LENGTH,
+        help="Steps written per agent (default 91 = WOMD 9.1 s). E.g. 201 for full-length nuPlan scenes.",
+    )
     cli = parser.parse_args()
 
     if cli.data_root:
@@ -1493,6 +1505,7 @@ if __name__ == "__main__":
                 max_maps=cli.max_maps,
                 num_workers=cli.num_workers,
                 output_dir=str(Path(cli.output_root) / sub.name),
+                trajectory_length=cli.trajectory_length,
             )
     else:
         folder = cli.data_folder or "data/processed/training"
@@ -1502,4 +1515,5 @@ if __name__ == "__main__":
             max_maps=cli.max_maps,
             num_workers=cli.num_workers,
             output_dir=str(Path(cli.output_root) / name),
+            trajectory_length=cli.trajectory_length,
         )
