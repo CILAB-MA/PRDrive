@@ -3912,6 +3912,11 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
                     agent_color = RED;
                 if (is_active_agent && env->entities[i].offroad_state > 0)
                     agent_color = LIGHTYELLOW;
+                {   // highlight one car (e.g. the adversarial car) when PRDRIVE_HIGHLIGHT_AGENT=<entity index>
+                    const char *hl = getenv("PRDRIVE_HIGHLIGHT_AGENT");
+                    if (hl && atoi(hl) == i)
+                        agent_color = RED;
+                }
 
                 // Filled cube + wireframe outline at the same color
                 rlPushMatrix();
@@ -4020,6 +4025,11 @@ void draw_scene(Drive *env, Client *client, int mode, int obs_only, int lasers, 
 
                     if (is_active_agent && env->entities[i].collision_state > 0)
                         wire_color = LIGHTYELLOW;
+                    {   // highlight one car when PRDRIVE_HIGHLIGHT_AGENT=<entity index>
+                        const char *hl = getenv("PRDRIVE_HIGHLIGHT_AGENT");
+                        if (hl && atoi(hl) == i)
+                            wire_color = RED;
+                    }
 
                     rlSetLineWidth(2.0f);
                     for (int j = 0; j < 4; j++) {
