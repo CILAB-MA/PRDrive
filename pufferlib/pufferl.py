@@ -34,6 +34,7 @@ import pufferlib.sweep
 import pufferlib.vector
 import pufferlib.pytorch
 import pufferlib.utils
+import pufferlib.sil_js
 
 from pufferlib.ocean.benchmark.evaluator import (
     Evaluator,
@@ -289,6 +290,13 @@ class PuffeRL:
                     f"  unsafe_tau={self.sil_unsafe_tau}",
                     flush=True,
                 )
+
+        # Self-imitation via JS divergence (Gangwani et al. 2019, PUFFER_SIL_JS=1).
+        self.sil_js = None
+        if pufferlib.sil_js.enabled():
+            self.sil_js = pufferlib.sil_js.SelfImitationJS(
+                obs_space, atn_space, rollout_horizon, device, config["gamma"], config["gae_lambda"]
+            )
 
         # Online buffer HER + potential-based goal shaping (PUFFER_HER=1).
         # Defaults are conservative after v1 NaN collapse (ratio 0.8 / shaping 0.05).
@@ -1028,6 +1036,23 @@ class PuffeRL:
             )
             if mb == 0 and self.sil_enabled:
                 self._sil_ingest(advantages)
+            if mb == 0 and self.sil_js is not None:
+                self.sil_js.prepare(
+                    self.observations,
+                    self.actions,
+                    self.rewards,
+                    self.terminals,
+                    self.masks,
+                    self.values,
+                    advantages,
+                    lambda v, r, t, rho, out: compute_puff_advantage(
+                        v, r, t, rho, out,
+                        config["gamma"],
+                        config["gae_lambda"],
+                        config["vtrace_rho_clip"],
+                        config["vtrace_c_clip"],
+                    ),
+                )
 
             profile("train_copy", epoch)
             adv = advantages.abs().sum(axis=1)
@@ -1206,6 +1231,12 @@ class PuffeRL:
             pg_loss1 = -adv * ratio
             pg_loss2 = -adv * torch.clamp(ratio, 1 - clip_coef, 1 + clip_coef)
             pg_loss = (torch.max(pg_loss1, pg_loss2) * mb_masks).sum() / valid_count
+            if self.sil_js is not None and self.sil_js.active:
+                js_pg_loss = self.sil_js.policy_loss(idx, ratio, mb_masks, clip_coef)
+                losses["sil_js_env_pg_loss"] += pg_loss.item() / self.total_minibatches
+                losses["sil_js_pg_loss"] += js_pg_loss.item() / self.total_minibatches
+                losses["sil_js_v_loss"] += self.sil_js.critic_step(mb_obs, idx, mb_masks) / self.total_minibatches
+                pg_loss = self.sil_js.mu * js_pg_loss + (1 - self.sil_js.mu) * pg_loss
 
             # Value loss
             newvalue = newvalue.view(mb_returns.shape)
@@ -1389,6 +1420,8 @@ class PuffeRL:
 
         # Reprioritize experience
         profile("train_misc", epoch)
+        if self.sil_js is not None:
+            self.sil_js.update_discriminator(self.observations, self.actions, self.masks)
         if config["anneal_lr"]:
             self.scheduler.step()
 
@@ -1610,6 +1643,8 @@ class PuffeRL:
 
         if self.drive_diag is not None:
             logs.update(self.drive_diag.report(self.sil_size, self.sil_actions))
+        if self.sil_js is not None:
+            logs.update(self.sil_js.stats)
         if self.eval_stats:
             logs.update(self.eval_stats)
             self.eval_stats = {}
@@ -1685,6 +1720,8 @@ class PuffeRL:
         state_path = os.path.join(path, "trainer_state.pt")
         torch.save(state, state_path + ".tmp")
         os.rename(state_path + ".tmp", state_path)
+        if self.sil_js is not None:
+            torch.save(self.sil_js.state_dict(), os.path.join(path, "sil_js_state.pt"))
 
         # Upload checkpoint to wandb
         if isinstance(self.logger, WandbLogger) and os.getenv("PUFFER_UPLOAD_MODELS", "1") == "1":

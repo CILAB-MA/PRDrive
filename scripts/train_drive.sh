@@ -40,6 +40,7 @@ for seed in $seeds; do
     for route in ${ROUTES:-0.0 0.1}; do
         for sil in ${SILS:-0 1}; do
             name="route${route}_sil${sil}"
+            [[ ${PUFFER_SIL_JS:-0} == 1 ]] && name+="_siljs"
             run="$root/${name}_s$seed"
             mkdir "$run"
             echo "$run"
