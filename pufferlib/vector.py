@@ -84,6 +84,7 @@ class Serial:
                 masks=self.masks[ptr:end],
                 actions=self.actions[ptr:end],
                 hard_agents=self.hard_agents[ptr:end],
+                drive_keys=self.drive_keys[ptr:end],
                 her_ego_xy=self.her_ego_xy[ptr:end],
                 her_ego_heading=self.her_ego_heading[ptr:end],
                 her_goal_xy=self.her_goal_xy[ptr:end],
@@ -95,7 +96,7 @@ class Serial:
             env = env_creators[i](*env_args[i], buf=buf_i, seed=seed_i, **env_kwargs[i])
             self.envs.append(env)
 
-        self.driver_env = driver = self.envs[0]
+        self.driver_env = self.envs[0]
         self.emulated = self.driver_env.emulated
         check_envs(self.envs, self.driver_env)
         self.agents_per_env = [env.num_agents for env in self.envs]
@@ -144,7 +145,7 @@ class Serial:
             actions = np.ascontiguousarray(actions)
 
         actions = send_precheck(self, actions)
-        rewards, dones, truncateds, self.infos = [], [], [], []
+        self.infos = []
         pending = getattr(self, "pending_plr_values", None)
         if pending is not None:
             pending = np.asarray(pending, dtype=np.float32).reshape(-1)
@@ -220,6 +221,7 @@ def _worker_process(
         actions=atn_arr,
         values=np.ndarray(shape, dtype=np.float32, buffer=shm["values"])[worker_idx],
         hard_agents=np.ndarray(shape, dtype=np.float32, buffer=shm["hard_agents"])[worker_idx],
+        drive_keys=np.ndarray(shape, dtype=np.int64, buffer=shm["drive_keys"])[worker_idx],
         her_ego_xy=np.ndarray((*shape, 2), dtype=np.float32, buffer=shm["her_ego_xy"])[worker_idx],
         her_ego_heading=np.ndarray((*shape, 2), dtype=np.float32, buffer=shm["her_ego_heading"])[worker_idx],
         her_goal_xy=np.ndarray((*shape, 2), dtype=np.float32, buffer=shm["her_goal_xy"])[worker_idx],
@@ -227,6 +229,7 @@ def _worker_process(
     )
     buf["masks"][:] = True
     buf["hard_agents"][:] = 0
+    buf["drive_keys"][:] = 0
     buf["her_ego_xy"][:] = 0
     buf["her_ego_heading"][:] = 0
     buf["her_goal_xy"][:] = 0
@@ -368,6 +371,7 @@ class Multiprocessing:
             masks=RawArray("b", num_agents),
             values=RawArray("f", num_agents),
             hard_agents=RawArray("f", num_agents),
+            drive_keys=RawArray("q", num_agents),
             her_ego_xy=RawArray("f", num_agents * 2),
             her_ego_heading=RawArray("f", num_agents * 2),
             her_goal_xy=RawArray("f", num_agents * 2),
@@ -388,6 +392,7 @@ class Multiprocessing:
             masks=np.ndarray(shape, dtype=bool, buffer=self.shm["masks"]),
             values=np.ndarray(shape, dtype=np.float32, buffer=self.shm["values"]),
             hard_agents=np.ndarray(shape, dtype=np.float32, buffer=self.shm["hard_agents"]),
+            drive_keys=np.ndarray(shape, dtype=np.int64, buffer=self.shm["drive_keys"]),
             her_ego_xy=np.ndarray((*shape, 2), dtype=np.float32, buffer=self.shm["her_ego_xy"]),
             her_ego_heading=np.ndarray((*shape, 2), dtype=np.float32, buffer=self.shm["her_ego_heading"]),
             her_goal_xy=np.ndarray((*shape, 2), dtype=np.float32, buffer=self.shm["her_goal_xy"]),
@@ -396,11 +401,13 @@ class Multiprocessing:
             train_progress=np.ndarray(2, dtype=np.int64, buffer=self.shm["train_progress"]),
         )
         self.hard_agents = self.buf["hard_agents"].ravel()
+        self.drive_keys = self.buf["drive_keys"].ravel()
         self.her_ego_xy = self.buf["her_ego_xy"].reshape(-1, 2)
         self.her_ego_heading = self.buf["her_ego_heading"].reshape(-1, 2)
         self.her_goal_xy = self.buf["her_goal_xy"].reshape(-1, 2)
         self.buf["values"].fill(np.nan)
         self.buf["hard_agents"][:] = 0
+        self.buf["drive_keys"][:] = 0
         self.buf["her_ego_xy"][:] = 0
         self.buf["her_ego_heading"][:] = 0
         self.buf["her_goal_xy"][:] = 0
@@ -581,8 +588,6 @@ class Multiprocessing:
 
         self.buf["semaphores"][:] = RESET
         for i in range(self.num_workers):
-            start = i * self.envs_per_worker
-            end = (i + 1) * self.envs_per_worker
             self.send_pipes[i].send(seed + i)
 
     def notify(self):
@@ -625,7 +630,6 @@ class Ray:
         atn_space = driver_env.single_action_space
         atn_shape = atn_space.shape
 
-        shape = (num_workers, agents_per_worker)
         self.obs_batch_shape = (self.agents_per_batch, *obs_shape)
         self.atn_batch_shape = (self.workers_per_batch, agents_per_worker, *atn_shape)
 
@@ -665,7 +669,6 @@ class Ray:
     def recv(self):
         recv_precheck(self)
         recvs = []
-        next_env_id = []
         workers_per_batch = self.workers_per_batch
         if self.env_pool:
             recvs = self.ray.get(self.async_handles[:workers_per_batch])
@@ -897,7 +900,6 @@ def autotune(
     reset_percent = 100 * sum(reset_times) / sum_time
     sps = steps * num_agents / sum_time
     step_variance = 100 * np.std(step_times) / np.mean(step_times)
-    reset_mean = np.mean(reset_times)
     ram_usage = max(1, (idle_ram - load_ram)) / 1e9
 
     obs_size_gb = np.prod(obs_space.shape) * np.dtype(obs_space.dtype).itemsize * num_agents / 1e9
@@ -952,7 +954,6 @@ def autotune(
     )
 
     strategy_min_envs_per_worker = int(np.ceil((batch_size + 1) / num_cores))
-    strategy_num_envs = []
     for envs_per_worker in range(strategy_min_envs_per_worker, batch_size):
         num_envs = envs_per_worker * num_cores
         if num_envs > max_envs:
@@ -1030,7 +1031,6 @@ def autotune(
 
             steps += 1
 
-        end = time.time()
         envs.close()
         sps = steps * envs.agents_per_batch / step_time
         print(f"SPS: {sps:.3f}")

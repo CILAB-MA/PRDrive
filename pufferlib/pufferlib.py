@@ -24,6 +24,7 @@ def set_buffers(env, buf=None):
         env.terminals = np.zeros(env.num_agents, dtype=bool)
         env.truncations = np.zeros(env.num_agents, dtype=bool)
         env.masks = np.ones(env.num_agents, dtype=bool)
+        env.drive_keys = np.zeros(env.num_agents, dtype=np.int64)
         env.hard_agents = np.zeros(env.num_agents, dtype=np.float32)
         env.her_ego_xy = np.zeros((env.num_agents, 2), dtype=np.float32)
         env.her_ego_heading = np.zeros((env.num_agents, 2), dtype=np.float32)
@@ -42,6 +43,7 @@ def set_buffers(env, buf=None):
         env.truncations = buf["truncations"]
         env.masks = buf["masks"]
         env.actions = buf["actions"]
+        env.drive_keys = buf.get("drive_keys")
         if "hard_agents" in buf:
             env.hard_agents = buf["hard_agents"]
         else:
@@ -219,7 +221,7 @@ class EpisodeStats(gymnasium.Wrapper):
                     continue
 
                 try:
-                    x = int(v)  # probably a value
+                    int(v)  # Check whether this is a scalar
                     info[k] = v
                     continue
                 except TypeError:
@@ -349,7 +351,7 @@ class MultiagentEpisodeStats(PettingZooWrapper):
                         continue
 
                     try:
-                        x = int(v)  # probably a value
+                        int(v)  # Check whether this is a scalar
                         agent_info[k] = v
                         continue
                     except TypeError:

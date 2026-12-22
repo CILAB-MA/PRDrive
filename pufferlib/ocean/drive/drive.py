@@ -168,15 +168,24 @@ class Drive(pufferlib.PufferEnv):
         elif exclusion_file:
             if not (dynamics_model == "delta_local" and episode_length == 110 and
                     dt == 0.1 and goal_radius == 2.5 and init_steps == 0 and early_collision_end == 5):
-                raise ValueError("10K exclusion settings do not match delta_local training")
+                raise ValueError("Drive exclusion settings do not match delta_local training")
             with open(exclusion_file) as src:
                 exclusion = json.load(src)
             if os.path.realpath(map_dir) != exclusion["map_dir"] or num_maps != exclusion["num_maps"]:
                 raise ValueError("Exclusion file does not match the training pool")
             self._excluded_masks = {int(k): v for k, v in exclusion["masks"].items()}
+        self.mix_rate = float(os.getenv("DRIVE_HARD_FRACTION", "0")) if exclusion_file else 0.0
+        if not 0 <= self.mix_rate <= 1:
+            raise ValueError("DRIVE_HARD_FRACTION must be in [0, 1]")
         self._hard_slots_by_map = None
         self.n_hard_cars = 0
         fail_cars_path = fail_cars_path or os.environ.get("FAIL_CARS_PATH", "") or None
+        if self.mix_rate:
+            with np.load(fail_cars_path) as targets:
+                self.mix_ids = np.unique(targets["original_map_id"]).astype(np.int32)
+            if not self.mix_ids.size:
+                raise ValueError("No hard maps after exclusions")
+            self.mix_rng = np.random.default_rng(seed)
         if self._prepared:
             self._hard_slots_by_map = {int(k): set(v) for k,v in prepared["tracked"].items()}
             self.n_hard_cars = prepared["tracked_agents"]
@@ -539,6 +548,16 @@ class Drive(pufferlib.PufferEnv):
         hard = getattr(self, "hard_agents", None)
         if hard is None:
             return
+        keys = getattr(self, "drive_keys", None)
+        if keys is not None:
+            keys.fill(0)
+            for i, mid in enumerate(self.map_ids):
+                tracked = (self._hard_slots_by_map or {}).get(int(mid), ())
+                start, end = self.agent_offsets[i:i+2]
+                keys[start:end] = [
+                    (1 + (int(mid) << 32) + int(slot)) * (-1 if slot in tracked else 1)
+                    for slot in self.original_slots[i]
+                ]
         hard[:] = 0
         if self._prepared or os.getenv("DRIVE_METRICS_ONLY") == "1":
             return
@@ -572,6 +591,12 @@ class Drive(pufferlib.PufferEnv):
     def _build_map_id_queue(self, batch_size):
         if self._explicit_map_id_queue is not None:
             return self._explicit_map_id_queue
+        if self.mix_rate:
+            size = batch_size * 2 + 128
+            queue = self.mix_rng.integers(0, self.num_maps, size, dtype=np.int32)
+            use = self.mix_rng.random(size) < self.mix_rate
+            queue[use] = self.mix_rng.choice(self.mix_ids, use.sum())
+            return queue
         if self.level_sampler is None:
             return None
         return self.level_sampler.sample_queue(self.controllable_counts, batch_size)
@@ -1069,7 +1094,7 @@ class Drive(pufferlib.PufferEnv):
         data = {}
 
         if self.reg_mode == RegMode.KL_ANCHOR:
-            from examples.train_bc_policy import BCPolicy, load_bc_policy
+            from examples.train_bc_policy import load_bc_policy
 
             if self.dynamics_model == "delta_local":
                 output_sizes = [binding.NUM_DX_BINS, binding.NUM_DY_BINS, binding.NUM_YAW_BINS]

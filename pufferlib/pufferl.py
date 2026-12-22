@@ -14,7 +14,6 @@ import ast
 import time
 import random
 import shutil
-import subprocess
 import argparse
 import importlib
 import configparser
@@ -45,7 +44,7 @@ from pufferlib.ocean.benchmark.evaluator import (
 )
 
 try:
-    from pufferlib import _C
+    from pufferlib import _C  # noqa: F401 - registers the advantage kernel
 except ImportError:
     raise ImportError(
         "Failed to import C/CUDA advantage kernel. If you have non-default PyTorch, try installing with --no-build-isolation"
@@ -421,6 +420,13 @@ class PuffeRL:
         # Initializations
         self.config = config
         self.vecenv = vecenv
+        self.drive_diag = None
+        if os.getenv("DRIVE_SIL_METRICS", "0") == "1" and hasattr(vecenv, "drive_keys"):
+            from pufferlib.sil_diagnostics import DriveDiagnostics
+            self.drive_diag = DriveDiagnostics(
+                total_agents, self.rewards, self.sil_capacity if self.sil_enabled else 0,
+                max(1, int(os.getenv("DRIVE_GRAD_INTERVAL", "100"))))
+
         self.epoch = 0
         self.global_step = 0
         self.last_log_step = 0
@@ -722,6 +728,12 @@ class PuffeRL:
             profile("eval_misc", epoch)
             env_id = slice(env_id[0], env_id[-1] + 1)
 
+            if self.drive_diag is not None:
+                start = int(self.ep_indices[env_id.start].item())
+                self.drive_diag.observe(
+                    env_id, slice(start, start + env_id.stop - env_id.start),
+                    int(self.ep_lengths[env_id.start].item()), self.vecenv.drive_keys[env_id],
+                    r, d, t, self.sil_tau)
             self.global_step += int(mask.sum())
 
             profile("eval_copy", epoch)
@@ -887,10 +899,6 @@ class PuffeRL:
         # Reset agent_dead for next rollout
         self.agent_dead.zero_()
 
-        # # TEMP
-        # self.masks.fill_(1.0)
-        # self.perc_transitions_trained_on = 1.0
-
         profile.end()
         return self.stats
 
@@ -918,12 +926,15 @@ class PuffeRL:
             n = int(rets.shape[0])
             # Cap a single ingest so one lucky batch cannot dominate the ring.
             max_push = min(n, max(self.sil_batch * 4, 1))
+            pick = None
             if n > max_push:
                 pick = torch.randperm(n, device=rets.device)[:max_push]
                 obs, actions, rets = obs[pick], actions[pick], rets[pick]
                 n = max_push
             cap = self.sil_capacity
             ptr = self.sil_ptr
+            if self.drive_diag is not None:
+                self.drive_diag.ingest(sel, pick, ptr)
             if ptr + n <= cap:
                 self.sil_obs[ptr : ptr + n] = obs
                 self.sil_actions[ptr : ptr + n] = actions
@@ -967,6 +978,8 @@ class PuffeRL:
             return zero, zero, 0
         w = delta[mask]
         # Detach weights for the policy term (standard SIL); value uses (R-V)_+.
+        if self.drive_diag is not None:
+            self.drive_diag.replay(self.epoch, idx, mask, -w.detach() * logprob[mask], self.policy)
         pi_loss = -(w.detach() * logprob[mask]).mean()
         v_loss = 0.5 * (w.pow(2)).mean()
         if self._sil_stats is not None:
@@ -991,11 +1004,9 @@ class PuffeRL:
         if self.sil_enabled:
             self._sil_stats = defaultdict(float)
 
-        b0 = config["prio_beta0"]
         a = config["prio_alpha"]
         clip_coef = config["clip_coef"]
         vf_clip = config["vf_clip_coef"]
-        anneal_beta = b0 + (1 - b0) * a * self.epoch / self.total_epochs
         self.ratio[:] = 1
 
         for mb in range(self.total_minibatches):
@@ -1133,14 +1144,11 @@ class PuffeRL:
                     self._hard_stats["boost_sample_hits"] += sample_hits
                     self.hard_boost_sample_hits_total += sample_hits
                 self._hard_stats["n"] += 1
-            mb_prio = (self.segments * prio_probs[idx, None]) ** -anneal_beta
             mb_obs = self.observations[idx]
             mb_actions = self.actions[idx]
             mb_logprobs = self.logprobs[idx]
             mb_rewards = self.rewards[idx]
             mb_terminals = self.terminals[idx]
-            mb_truncations = self.truncations[idx]
-            mb_ratio = self.ratio[idx]
             mb_values = self.values[idx]
             mb_returns = advantages[idx] + mb_values
             mb_advantages = advantages[idx]
@@ -1222,8 +1230,6 @@ class PuffeRL:
 
             with torch.no_grad():
                 # KL and clipfrac diagnostics — exclude dead timesteps
-                masked_logratio = logratio * mb_masks
-                masked_ratio = ratio * mb_masks
                 old_approx_kl = ((-logratio) * mb_masks).sum() / valid_count
                 approx_kl = (((ratio - 1) - logratio) * mb_masks).sum() / valid_count
                 clipfrac = (((ratio - 1.0).abs() > config["clip_coef"]) * mb_masks).sum() / valid_count
@@ -1293,20 +1299,6 @@ class PuffeRL:
                 _, human_log_prob, human_entropy = pufferlib.pytorch.sample_logits(
                     logits=human_logits, action=human_actions
                 )
-
-                with torch.no_grad():
-                    # Policy actions and corresponding entropy at human observations
-                    policy_actions, _, policy_entropy = pufferlib.pytorch.sample_logits(human_logits)
-
-                    # Estimate how off-policy the human observations are relative to the on-policy samples.
-                    # The assumption is that if the human observations are very off-policy,
-                    # then the entropy of sampled actions conditioned on the human observation is higher than
-                    # the entropy at the on-policy collected observations, since the policy is more uncertain about which action to take.
-                    _, human_log_prob_obs, human_entropy_obs = pufferlib.pytorch.sample_logits(logits=human_logits)
-
-                    relative_entropy = human_entropy_obs.mean() - entropy.mean()
-                    logratio_human_data = human_log_prob_obs - mb_logprobs[: human_log_prob_obs.shape[0], 0]
-                    human_obs_importance = logratio_human_data.exp()
 
                 # Average and clip
                 human_log_prob = torch.clamp(human_log_prob, -15, 0)
@@ -1503,7 +1495,6 @@ class PuffeRL:
             losses["her_nan_trips"] = float(self.her_nan_trips)
 
         profile.end()
-        logs = None
         self.epoch += 1
         done_training = self.global_step >= config["total_timesteps"]
 
@@ -1562,7 +1553,7 @@ class PuffeRL:
                 self._save_plr_buffer(track_state)
 
         if done_training or self.global_step == 0 or time.time() > self.last_log_time + 0.25:
-            logs = self.mean_and_log()
+            self.mean_and_log()
             self.losses = losses
             self.print_dashboard()
             self.stats = defaultdict(list)
@@ -1617,6 +1608,8 @@ class PuffeRL:
             "data/anchor_entropy": self.data.get("data/anchor_entropy", 0),
         }
 
+        if self.drive_diag is not None:
+            logs.update(self.drive_diag.report(self.sil_size, self.sil_actions))
         if self.eval_stats:
             logs.update(self.eval_stats)
             self.eval_stats = {}
@@ -1694,7 +1687,7 @@ class PuffeRL:
         os.rename(state_path + ".tmp", state_path)
 
         # Upload checkpoint to wandb
-        if isinstance(self.logger, WandbLogger):
+        if isinstance(self.logger, WandbLogger) and os.getenv("PUFFER_UPLOAD_MODELS", "1") == "1":
             import wandb
 
             artifact = wandb.Artifact(
@@ -2027,7 +2020,6 @@ def downsample(arr, m):
     if m == 0:
         return [arr[-1]]
 
-    orig_arr = arr
     last = arr[-1]
     arr = arr[:-1]
     arr = np.array(arr)
@@ -2110,6 +2102,9 @@ class WandbLogger:
         self.wandb.log(logs, step=step)
 
     def close(self, model_path):
+        if os.getenv("PUFFER_UPLOAD_MODELS", "1") != "1":
+            self.wandb.finish()
+            return
         artifact = self.wandb.Artifact(self.run_id, type="model")
         artifact.add_file(model_path)
         self.wandb.run.log_artifact(artifact)
@@ -2388,7 +2383,6 @@ def verify(env_name, args=None, vecenv=None):
         # Populate inferred trajectory arrays for visualization
         driver._prepare_human_data()
 
-    num_agents = vecenv.observation_space.shape[0]
     device = args["train"]["device"]
 
     if driver.render_mode == 1:
@@ -2610,7 +2604,7 @@ def profile(args=None, env_name=None, vecenv=None, policy=None):
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True) as prof:
         with record_function("model_inference"):
             for _ in range(10):
-                stats = pufferl.evaluate()
+                pufferl.evaluate()
                 pufferl.train()
 
     print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=10))
@@ -2683,25 +2677,19 @@ def load_policy(args, vecenv, env_name=""):
     load_id = args["load_id"]
     if load_id is not None:
         if args["neptune"]:
-            path = NeptuneLogger(args, load_id, mode="read-only").download()
+            load_path = NeptuneLogger(args, load_id, mode="read-only").download()
         elif args["wandb"]:
-            path = WandbLogger(args, load_id).download()
+            load_path = WandbLogger(args, load_id).download()
         else:
             raise pufferlib.APIUsageError("No run id provided for eval")
-
-        checkpoint = torch.load(load_path, map_location=device, weights_only=False)
-        policy.load_state_dict(_load_state_dict(checkpoint, device))
-
-    load_path = args["load_model_path"]
+    else:
+        load_path = args["load_model_path"]
     if load_path == "latest":
         load_path = max(glob.glob(f"experiments/{env_name}*.pt"), key=os.path.getctime)
 
     if load_path is not None:
         checkpoint = torch.load(load_path, map_location=device, weights_only=False)
         policy.load_state_dict(_load_state_dict(checkpoint, device))
-        # state_path = os.path.join(*load_path.split('/')[:-1], 'state.pt')
-        # optim_state = torch.load(state_path)['optimizer_state_dict']
-        # pufferl.optimizer.load_state_dict(optim_state)
 
     return policy
 
