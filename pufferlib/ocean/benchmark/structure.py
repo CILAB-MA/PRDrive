@@ -14,6 +14,8 @@ FAIL_COLLISION_EMA = 0.5
 # Mean collision/off-road steps on completed episodes for the worst car.
 FAIL_MULTI_HIT = 2.0
 MIN_OUTCOME_EPISODES = 2
+# Published human-replay and zero-shot tables are one rollout per map.
+EVAL_N_EPISODES = 1
 # Ties when pooling seeds: catastrophe > spread > one-car > solved.
 _STRUCTURE_SEVERITY = {
     "many_fail": 0,
@@ -161,37 +163,42 @@ class FailTracker:
             if unsafe.shape != successes.shape:
                 raise ValueError("unsafe must have the same shape as successes")
 
-        live, finish = episode_live_mask(dones)
-        _, agents = successes.shape
-        partial_goal = np.zeros(agents, dtype=np.float64)
-        partial_unsafe = np.zeros(agents, dtype=np.float64)
-        partial_hits = np.zeros(agents, dtype=np.float64)
-        n_fail = np.zeros(agents, dtype=np.float64)
-        n_coll = np.zeros(agents, dtype=np.float64)
-        n_hits = np.zeros(agents, dtype=np.float64)
-        n_episodes = np.zeros(agents, dtype=np.float64)
-        for t in range(successes.shape[0]):
-            step_unsafe = (
-                np.zeros(agents, dtype=np.float64)
-                if unsafe is None
-                else (unsafe[t] > 0).astype(np.float64)
-            )
-            step_goal = (successes[t] > 0).astype(np.float64)
-            partial_goal = np.where(live[t], np.maximum(partial_goal, step_goal), partial_goal)
-            partial_unsafe = np.where(live[t], np.maximum(partial_unsafe, step_unsafe), partial_unsafe)
-            partial_hits = np.where(live[t], partial_hits + step_unsafe, partial_hits)
-            scored = partial_goal if unsafe is None else partial_goal * (1.0 - partial_unsafe)
-            n_fail += np.where(finish[t], 1.0 - scored, 0.0)
-            n_coll += np.where(finish[t], partial_unsafe, 0.0)
-            n_hits += np.where(finish[t], partial_hits, 0.0)
-            n_episodes += finish[t].astype(np.float64)
-            partial_goal = np.where(finish[t], 0.0, partial_goal)
-            partial_unsafe = np.where(finish[t], 0.0, partial_unsafe)
-            partial_hits = np.where(finish[t], 0.0, partial_hits)
+        n_fail, n_coll, n_hits, n_episodes = outcome_totals(successes, dones, unsafe)
+        self._blend(map_id, n_fail, n_coll, n_hits, n_episodes)
+
+    def update_repeats(self, map_id, repeats):
+        """Blend one pooled rate from every copy of a map.
+
+        Episode counts are summed across copies, then the EMA moves once.
+        Repeating a map inside a batch does not apply the EMA once per copy.
+        """
+        total_fail = total_coll = total_hits = total_episodes = None
+        width = None
+        for item in repeats:
+            successes, dones, unsafe = _repeat_arrays(item)
+            if dones is None:
+                continue
+            n_fail, n_coll, n_hits, n_episodes = outcome_totals(successes, dones, unsafe)
+            if width is None:
+                width = int(n_fail.shape[0])
+                total_fail = n_fail[:width].copy()
+                total_coll = n_coll[:width].copy()
+                total_hits = n_hits[:width].copy()
+                total_episodes = n_episodes[:width].copy()
+                continue
+            width = min(width, int(n_fail.shape[0]))
+            total_fail = total_fail[:width] + n_fail[:width]
+            total_coll = total_coll[:width] + n_coll[:width]
+            total_hits = total_hits[:width] + n_hits[:width]
+            total_episodes = total_episodes[:width] + n_episodes[:width]
+        if total_fail is None:
+            return
+        self._blend(map_id, total_fail, total_coll, total_hits, total_episodes)
+
+    def _blend(self, map_id, n_fail, n_coll, n_hits, n_episodes):
         fail_rate = np.divide(n_fail, n_episodes, out=np.zeros_like(n_fail), where=n_episodes > 0)
         coll_rate = np.divide(n_coll, n_episodes, out=np.zeros_like(n_coll), where=n_episodes > 0)
         hit_mean = np.divide(n_hits, n_episodes, out=np.zeros_like(n_hits), where=n_episodes > 0)
-
         map_id = int(map_id)
         n_store = min(int(fail_rate.shape[0]), self.fail_ema.shape[1])
         alpha = self.alpha
@@ -214,6 +221,90 @@ class FailTracker:
                     (1.0 - alpha) * self.hit_ema[map_id, agent] + alpha * float(hit_mean[agent])
                 )
             self.outcome_n[map_id, agent] += visits
+
+
+def _repeat_arrays(item):
+    if isinstance(item, dict):
+        successes = item.get("successes")
+        dones = item.get("dones")
+        unsafe = item.get("unsafe")
+        rewards = item.get("rewards")
+    else:
+        successes, dones, unsafe = item
+        rewards = None
+    if dones is None:
+        return None, None, None
+    if successes is None:
+        if rewards is None:
+            return None, None, None
+        rewards = np.asarray(rewards)
+        successes = (rewards > 0).astype(np.float64)
+        if unsafe is None:
+            unsafe = (rewards < 0).astype(np.float64)
+    return successes, dones, unsafe
+
+
+def outcome_totals(successes, dones, unsafe=None):
+    """Finished-episode fail, collision, hit, and episode counts per vehicle."""
+    successes = np.asarray(successes, dtype=np.float64)
+    dones = np.asarray(dones, dtype=np.float64)
+    if successes.ndim == 1:
+        successes = successes[:, None]
+        dones = dones[:, None]
+        if unsafe is not None:
+            unsafe = np.asarray(unsafe, dtype=np.float64)[:, None]
+    if successes.shape != dones.shape:
+        raise ValueError("successes and dones must have the same shape")
+    if unsafe is not None:
+        unsafe = np.asarray(unsafe, dtype=np.float64)
+        if unsafe.shape != successes.shape:
+            raise ValueError("unsafe must have the same shape as successes")
+    live, finish = episode_live_mask(dones)
+    _, agents = successes.shape
+    partial_goal = np.zeros(agents, dtype=np.float64)
+    partial_unsafe = np.zeros(agents, dtype=np.float64)
+    partial_hits = np.zeros(agents, dtype=np.float64)
+    n_fail = np.zeros(agents, dtype=np.float64)
+    n_coll = np.zeros(agents, dtype=np.float64)
+    n_hits = np.zeros(agents, dtype=np.float64)
+    n_episodes = np.zeros(agents, dtype=np.float64)
+    for t in range(successes.shape[0]):
+        step_unsafe = (
+            np.zeros(agents, dtype=np.float64)
+            if unsafe is None
+            else (unsafe[t] > 0).astype(np.float64)
+        )
+        step_goal = (successes[t] > 0).astype(np.float64)
+        partial_goal = np.where(live[t], np.maximum(partial_goal, step_goal), partial_goal)
+        partial_unsafe = np.where(live[t], np.maximum(partial_unsafe, step_unsafe), partial_unsafe)
+        partial_hits = np.where(live[t], partial_hits + step_unsafe, partial_hits)
+        scored = partial_goal if unsafe is None else partial_goal * (1.0 - partial_unsafe)
+        n_fail += np.where(finish[t], 1.0 - scored, 0.0)
+        n_coll += np.where(finish[t], partial_unsafe, 0.0)
+        n_hits += np.where(finish[t], partial_hits, 0.0)
+        n_episodes += finish[t].astype(np.float64)
+        partial_goal = np.where(finish[t], 0.0, partial_goal)
+        partial_unsafe = np.where(finish[t], 0.0, partial_unsafe)
+        partial_hits = np.where(finish[t], 0.0, partial_hits)
+    return n_fail, n_coll, n_hits, n_episodes
+
+
+def localized_collision_score(fail_ema, coll_ema, outcome_n):
+    """Map score for one repeated failure.
+
+    Returns that car's collision EMA when exactly one car has fail EMA above
+    ``FAIL_CAR_EMA`` after ``MIN_OUTCOME_EPISODES``. Every other map scores 0,
+    including several failing cars and cars that have not been seen enough.
+    """
+    fail = np.asarray(fail_ema, dtype=np.float64).reshape(-1)
+    coll = np.asarray(coll_ema, dtype=np.float64).reshape(-1)
+    visits = np.asarray(outcome_n, dtype=np.float64).reshape(-1)
+    if fail.size == 0 or fail.shape != coll.shape or fail.shape != visits.shape:
+        return 0.0
+    failing = (visits >= float(MIN_OUTCOME_EPISODES)) & (fail > float(FAIL_CAR_EMA))
+    if int(failing.sum()) != 1:
+        return 0.0
+    return float(coll[int(np.flatnonzero(failing)[0])])
 
 
 def majority_structure(categories):

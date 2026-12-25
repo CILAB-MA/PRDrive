@@ -1,6 +1,7 @@
 """WOSAC evaluation class for PufferDrive."""
 
 import copy
+import csv
 import torch
 import numpy as np
 import pandas as pd
@@ -18,6 +19,7 @@ from pufferlib.ocean.benchmark import metrics
 from pufferlib.ocean.benchmark import estimators
 from pufferlib.ocean.drive.level_sampler import (
     merge_sampler_states,
+    sampling_track_stats,
     score_replay_weights,
 )
 from pufferlib.ocean.benchmark.structure import (
@@ -864,12 +866,33 @@ def structure_scalars(logs, prefix="analyze/structure", plr_state=None):
     return stats, map_categories
 
 
+PLR_HPARAM_KEYS = (
+    "temperature",
+    "staleness_coef",
+    "score_aggregate",
+    "score_transform",
+    "invert_scores",
+)
+
+
+def sampler_hparams(sampler):
+    if sampler is None:
+        return {}
+    return {
+        "temperature": float(sampler.temperature),
+        "staleness_coef": float(sampler.staleness_coef),
+        "score_aggregate": str(sampler.score_aggregate),
+        "score_transform": str(sampler.score_transform),
+        "invert_scores": bool(sampler.invert_scores),
+    }
+
+
 def unpack_plr_state(plr_state):
     """Accept (scores, seen), an outcomes tuple, or a dict."""
     if plr_state is None:
         return None
     if isinstance(plr_state, dict):
-        return {
+        packed = {
             "scores": plr_state.get("scores"),
             "seen": plr_state.get("seen"),
             "fail_ema": plr_state.get("fail_ema"),
@@ -877,6 +900,13 @@ def unpack_plr_state(plr_state):
             "hit_ema": plr_state.get("hit_ema"),
             "outcome_n": plr_state.get("outcome_n"),
         }
+        for key in PLR_HPARAM_KEYS:
+            if key in plr_state and plr_state[key] is not None:
+                packed[key] = plr_state[key]
+        for key in ("visits", "sample_weights"):
+            if key in plr_state and plr_state[key] is not None:
+                packed[key] = plr_state[key]
+        return packed
     scores, seen = plr_state[0], plr_state[1]
     fail = coll = hits = n = None
     if len(plr_state) >= 6:
@@ -1062,8 +1092,142 @@ def save_plr_state(path, plr_state, epoch=None, global_step=None):
         payload["outcome_n"] = np.asarray(packed["outcome_n"], dtype=np.float64)
         if packed.get("hit_ema") is not None:
             payload["hit_ema"] = np.asarray(packed["hit_ema"], dtype=np.float64)
+    if packed.get("temperature") is not None:
+        payload["temperature"] = np.float64(packed["temperature"])
+        payload["staleness_coef"] = np.float64(packed["staleness_coef"])
+        payload["score_aggregate"] = np.asarray(str(packed["score_aggregate"]))
+        payload["score_transform"] = np.asarray(str(packed.get("score_transform", "rank")))
+        payload["invert_scores"] = np.bool_(packed.get("invert_scores", False))
+    if packed.get("visits") is not None:
+        payload["visits"] = np.asarray(packed["visits"], dtype=np.int64)
+    if packed.get("sample_weights") is not None:
+        payload["sample_weights"] = np.asarray(packed["sample_weights"], dtype=np.float64)
     np.savez_compressed(path, **payload)
     return path
+
+
+SAMPLING_TRACK_COLUMNS = (
+    "epoch",
+    "global_step",
+    "temperature",
+    "staleness_coef",
+    "formula_top200",
+    "live_top200",
+    "visit_top200",
+    "formula_lf",
+    "live_lf",
+    "visit_lf",
+    "formula_gs",
+    "visit_gs",
+    "score_visit_spearman",
+    "visit_gini",
+    "top200_lf_share",
+    "n_visits",
+    "n_lf",
+    "n_seen",
+)
+
+
+def _sampling_track_from_packed(packed, k=200):
+    if packed is None or packed.get("scores") is None or packed.get("seen") is None:
+        return None
+    temperature = packed.get("temperature", 2.0)
+    staleness = packed.get("staleness_coef", 0.0)
+    return sampling_track_stats(
+        packed["scores"],
+        packed["seen"],
+        visits=packed.get("visits"),
+        sample_weights=packed.get("sample_weights"),
+        temperature=2.0 if temperature is None else float(temperature),
+        staleness_coef=0.0 if staleness is None else float(staleness),
+        invert_scores=bool(packed.get("invert_scores", False)),
+        score_transform=str(packed.get("score_transform", "rank")),
+        fail_ema=packed.get("fail_ema"),
+        outcome_n=packed.get("outcome_n"),
+        k=k,
+    )
+
+
+def append_sampling_track(out_dir, plr_state, epoch=None, global_step=None, k=200):
+    """Append one checkpoint row and return wandb keys for the same numbers."""
+    packed = unpack_plr_state(plr_state)
+    stats = _sampling_track_from_packed(packed, k=k)
+    if stats is None:
+        return None
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "sampling_track.csv")
+    if _track_epoch_written(path, epoch):
+        return None
+    row = {
+        "epoch": "" if epoch is None else int(epoch),
+        "global_step": "" if global_step is None else int(global_step),
+        "temperature": "" if packed.get("temperature") is None else float(packed["temperature"]),
+        "staleness_coef": "" if packed.get("staleness_coef") is None else float(packed["staleness_coef"]),
+    }
+    row.update(stats)
+    write_header = not os.path.exists(path) or os.path.getsize(path) == 0
+    with open(path, "a", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=SAMPLING_TRACK_COLUMNS)
+        if write_header:
+            writer.writeheader()
+        writer.writerow({key: _track_cell(row[key]) for key in SAMPLING_TRACK_COLUMNS})
+    _print_sampling_track(epoch, stats)
+    logged = {}
+    for key, value in stats.items():
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if np.isfinite(number):
+            logged[f"sampling/{key}"] = number
+    return logged
+
+
+def _track_epoch_written(path, epoch):
+    if epoch is None or not os.path.exists(path):
+        return False
+    with open(path) as handle:
+        lines = handle.readlines()
+    if len(lines) < 2:
+        return False
+    return lines[-1].split(",", 1)[0] == str(int(epoch))
+
+
+def _track_cell(value):
+    if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+        return int(value)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return value
+    if not np.isfinite(number):
+        return ""
+    return number
+
+
+def _print_sampling_track(epoch, stats):
+    def pct(key):
+        value = stats.get(key, float("nan"))
+        if not isinstance(value, float) or not np.isfinite(value):
+            return "—"
+        return f"{100.0 * value:.1f}%"
+
+    def num(key):
+        value = stats.get(key, float("nan"))
+        if not isinstance(value, float) or not np.isfinite(value):
+            return "—"
+        return f"{value:.2f}"
+
+    print(
+        f"[sampling] epoch={epoch} "
+        f"식 top200={pct('formula_top200')} "
+        f"live top200={pct('live_top200')} "
+        f"방문 top200={pct('visit_top200')} "
+        f"식 LF={pct('formula_lf')} "
+        f"방문 LF={pct('visit_lf')} "
+        f"spearman={num('score_visit_spearman')} "
+        f"gini={num('visit_gini')}"
+    )
 
 
 def load_plr_state(path):
@@ -1076,11 +1240,22 @@ def load_plr_state(path):
 
 
 def collect_train_plr_state(vecenv, worker_states=None):
+    hparams = {}
     if worker_states:
+        for state in worker_states.values():
+            if isinstance(state, dict):
+                hparams = {k: state[k] for k in PLR_HPARAM_KEYS if k in state}
+                if hparams:
+                    break
         merged = merge_sampler_states(worker_states.values())
         if merged is None:
             return None
-        return merged if isinstance(merged, dict) else {"scores": merged[0], "seen": merged[1]}
+        out = merged if isinstance(merged, dict) else {"scores": merged[0], "seen": merged[1]}
+        out.update(hparams)
+        weights = _mean_worker_weights(worker_states.values())
+        if weights is not None:
+            out["sample_weights"] = weights
+        return out
     states = []
     envs = getattr(vecenv, "envs", None)
     if envs:
@@ -1091,7 +1266,14 @@ def collect_train_plr_state(vecenv, worker_states=None):
     else:
         candidates = []
     for env in candidates:
-        state = {"scores": env.level_sampler.scores, "seen": env.level_sampler.seen}
+        sampler = env.level_sampler
+        state = {
+            "scores": sampler.scores,
+            "seen": sampler.seen,
+            "visits": sampler.visits,
+            "sample_weights": sampler.sample_weights(),
+        }
+        state.update(sampler_hparams(sampler))
         tracker = getattr(env, "fail_tracker", None)
         if tracker is not None:
             state.update(tracker.state_dict())
@@ -1101,7 +1283,26 @@ def collect_train_plr_state(vecenv, worker_states=None):
     merged = merge_sampler_states(states)
     if merged is None:
         return None
-    return merged if isinstance(merged, dict) else {"scores": merged[0], "seen": merged[1]}
+    out = merged if isinstance(merged, dict) else {"scores": merged[0], "seen": merged[1]}
+    out.update(sampler_hparams(candidates[0].level_sampler))
+    weights = _mean_worker_weights(states)
+    if weights is not None:
+        out["sample_weights"] = weights
+    return out
+
+
+def _mean_worker_weights(states):
+    rows = []
+    for state in states:
+        if not isinstance(state, dict):
+            continue
+        weights = state.get("sample_weights")
+        if weights is None:
+            continue
+        rows.append(np.asarray(weights, dtype=np.float64).reshape(-1))
+    if not rows:
+        return None
+    return np.mean(np.stack(rows, axis=0), axis=0)
 
 
 class Evaluator:

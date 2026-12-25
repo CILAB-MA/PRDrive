@@ -14,7 +14,6 @@ import ast
 import time
 import random
 import shutil
-import subprocess
 import argparse
 import importlib
 import configparser
@@ -38,13 +37,14 @@ import pufferlib.utils
 
 from pufferlib.ocean.benchmark.evaluator import (
     Evaluator,
+    append_sampling_track,
     collect_train_plr_state,
     save_plr_state,
     score_tail_map_ids,
 )
 
 try:
-    from pufferlib import _C
+    from pufferlib import _C  # noqa: F401 - registers the advantage kernel
 except ImportError:
     raise ImportError(
         "Failed to import C/CUDA advantage kernel. If you have non-default PyTorch, try installing with --no-build-isolation"
@@ -69,6 +69,7 @@ ADVANTAGE_CUDA = shutil.which("nvcc") is not None
 class PuffeRL:
     def __init__(self, config, vecenv, policy, logger=None, full_args=None):
         self.full_args = full_args
+        self.route_threshold = abs(float((full_args or {}).get("env", {}).get("reward_route_progress", 0.0)))
         # Backend perf optimization
         torch.set_float32_matmul_precision("high")
         torch.backends.cudnn.deterministic = config["torch_deterministic"]
@@ -138,6 +139,200 @@ class PuffeRL:
         # Tracks which agents have hit a terminal and should be ignored until world reset
         self.agent_dead = torch.zeros(total_agents, device=device, dtype=torch.bool)
         self.masks = torch.ones(segments, rollout_horizon, device=device)
+        # Off unless PUFFER_CLEAN_GOAL_PRIORITY=1. Running jobs keep |A|^alpha.
+        self.clean_goal_priority = os.environ.get("PUFFER_CLEAN_GOAL_PRIORITY", "") == "1"
+        if self.clean_goal_priority:
+            self.clean_kappa = float(os.environ.get("PUFFER_CLEAN_GOAL_KAPPA", "2.302585092994046"))
+            self.clean_beta = float(os.environ.get("PUFFER_CLEAN_GOAL_BETA", "20"))
+            self.clean_tau = float(os.environ.get("PUFFER_CLEAN_GOAL_TAU", "0.3"))
+            self.clean_surv = torch.ones(total_agents, device=device)
+            self.clean_gate = torch.zeros(segments, device=device)
+            print(
+                "clean-goal priority on"
+                f"  kappa={self.clean_kappa} beta={self.clean_beta} tau={self.clean_tau}",
+                flush=True,
+            )
+        # Track fail_cars.npz hard slots in priority sampling (FAIL_CARS_PATH / data_dir).
+        self.hard_seg = None
+        self._hard_stats = None
+        fail_cars_path = (full_args or {}).get("env", {}).get("fail_cars_path") or os.getenv("FAIL_CARS_PATH", "")
+        if not fail_cars_path:
+            cand = os.path.join(str(config.get("data_dir", "")), "fail_cars.npz")
+            if os.path.isfile(cand):
+                fail_cars_path = cand
+        # Multiply |A|^alpha weights for hard slots when >1 (PUFFER_HARD_CAR_BOOST).
+        # Mode:
+        #   all        = every hard slot
+        #   success    = hard slots with any r>0 in the segment
+        #   outcome    = hard slots with any r!=0 (success r>0 or failure r<0)
+        #   goal_hit   = hard slots with any r>=tau (sparse goal; ignores dense progress)
+        #   clean_goal = goal_hit and no r<=unsafe_tau in the segment (no coll/offroad)
+        self.hard_car_boost = float(os.environ.get("PUFFER_HARD_CAR_BOOST", "0") or "0")
+        self.hard_car_boost_mode = str(os.environ.get("PUFFER_HARD_CAR_BOOST_MODE", "all") or "all").lower()
+        if self.hard_car_boost_mode not in ("all", "success", "outcome", "goal_hit", "clean_goal"):
+            raise ValueError(
+                "PUFFER_HARD_CAR_BOOST_MODE must be all|success|outcome|goal_hit|clean_goal, "
+                f"got {self.hard_car_boost_mode!r}"
+            )
+        # Sparse goal is +1.0; hard progress is clipped to about ±0.25 — tau separates them.
+        self.hard_car_boost_tau = float(os.environ.get("PUFFER_HARD_CAR_BOOST_TAU", "0.5") or "0.5")
+        # Vehicle/offroad collision rewards default to -0.5.
+        self.hard_car_boost_unsafe_tau = float(
+            os.environ.get("PUFFER_HARD_CAR_BOOST_UNSAFE_TAU", "-0.4") or "-0.4"
+        )
+        # If set, minibatch sampling uses ONLY hard_seg rows (normals get weight 0).
+        self.hard_car_only = str(os.environ.get("PUFFER_HARD_CAR_ONLY", "0") or "0").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        # Multiply entropy bonus on hard_seg rows (PUFFER_HARD_ENT_MULT). 1.0 = off.
+        # Encourages action exploration on fail_cars without raising global ent_coef as much.
+        self.hard_ent_mult = float(os.environ.get("PUFFER_HARD_ENT_MULT", "1") or "1")
+        if self.hard_ent_mult < 1.0:
+            raise ValueError(f"PUFFER_HARD_ENT_MULT must be >= 1, got {self.hard_ent_mult}")
+        prepared = getattr(getattr(vecenv, "driver_env", None), "_prepared", False)
+        if not prepared and os.getenv("DRIVE_METRICS_ONLY") != "1" and fail_cars_path and os.path.isfile(fail_cars_path):
+            self.hard_seg = torch.zeros(segments, device=device)
+            data = np.load(fail_cars_path)
+            self.n_hard_cars = int(len(data["car_slot"]))
+            print(f"hard-car sample track on  n={self.n_hard_cars} path={fail_cars_path}", flush=True)
+            if self.hard_car_only:
+                print("hard-car only sampling on  (normals excluded from minibatch)", flush=True)
+            if self.hard_car_boost > 1.0:
+                extra = ""
+                if self.hard_car_boost_mode in ("goal_hit", "clean_goal"):
+                    extra = f" tau={self.hard_car_boost_tau}"
+                    if self.hard_car_boost_mode == "clean_goal":
+                        extra += f" unsafe_tau={self.hard_car_boost_unsafe_tau}"
+                print(
+                    f"hard-car boost on  x={self.hard_car_boost} mode={self.hard_car_boost_mode}{extra}",
+                    flush=True,
+                )
+            if self.hard_ent_mult > 1.0:
+                print(f"hard-car entropy mult on  x={self.hard_ent_mult}", flush=True)
+        else:
+            self.n_hard_cars = 0
+            if self.hard_car_boost > 1.0:
+                print("hard-car boost requested but FAIL_CARS_PATH missing; boost off", flush=True)
+                self.hard_car_boost = 0.0
+            if self.hard_car_only:
+                print("hard-car only requested but FAIL_CARS_PATH missing; only-mode off", flush=True)
+                self.hard_car_only = False
+            if self.hard_ent_mult > 1.0:
+                print("hard-car entropy mult requested but FAIL_CARS_PATH missing; off", flush=True)
+                self.hard_ent_mult = 1.0
+        # Absolute boost application counts (sample hits over the whole run).
+        self.hard_boost_sample_hits_total = 0
+
+        # Self-Imitation Learning (Oh et al. 2018): keep good past (s,a,R) and
+        # add -(R-V)_+ log π + β/2 ((R-V)_+)^2 on top of PPO.
+        self.sil_enabled = str(os.environ.get("PUFFER_SIL", "0") or "0").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self.sil_coef = float(os.environ.get("PUFFER_SIL_COEF", "0.1") or "0.1")
+        self.sil_vf_coef = float(os.environ.get("PUFFER_SIL_VF_COEF", "0.05") or "0.05")
+        self.sil_capacity = int(float(os.environ.get("PUFFER_SIL_CAPACITY", "131072") or "131072"))
+        self.sil_batch = int(float(os.environ.get("PUFFER_SIL_BATCH", "4096") or "4096"))
+        self.sil_hard_only = str(os.environ.get("PUFFER_SIL_HARD_ONLY", "1") or "1").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        if prepared:
+            self.sil_hard_only = False
+        # Prefer sparse goal successes (r>=tau) when filling the buffer.
+        self.sil_goal_only = str(os.environ.get("PUFFER_SIL_GOAL_ONLY", "1") or "1").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        # If set, only keep segments with a goal hit and no unsafe r<=unsafe_tau (clean success).
+        self.sil_clean = str(os.environ.get("PUFFER_SIL_CLEAN", "0") or "0").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self.sil_tau = float(os.environ.get("PUFFER_SIL_TAU", "0.5") or "0.5")
+        self.sil_unsafe_tau = float(os.environ.get("PUFFER_SIL_UNSAFE_TAU", "-0.4") or "-0.4")
+        self.sil_ptr = 0
+        self.sil_size = 0
+        self._sil_stats = None
+        self.sil_obs = None
+        self.sil_actions = None
+        self.sil_returns = None
+        if self.sil_enabled:
+            if self.sil_hard_only and self.hard_seg is None:
+                print("SIL hard_only requested but FAIL_CARS_PATH missing; SIL off", flush=True)
+                self.sil_enabled = False
+            else:
+                obs_shape = tuple(self.observations.shape[2:])
+                act_shape = tuple(self.actions.shape[2:])
+                self.sil_obs = torch.zeros(self.sil_capacity, *obs_shape, device=device, dtype=self.observations.dtype)
+                self.sil_actions = torch.zeros(
+                    self.sil_capacity, *act_shape, device=device, dtype=self.actions.dtype
+                )
+                self.sil_returns = torch.zeros(self.sil_capacity, device=device, dtype=torch.float32)
+                print(
+                    "SIL on"
+                    f"  coef={self.sil_coef} vf_coef={self.sil_vf_coef}"
+                    f"  capacity={self.sil_capacity} batch={self.sil_batch}"
+                    f"  hard_only={int(self.sil_hard_only)} goal_only={int(self.sil_goal_only)}"
+                    f"  clean={int(self.sil_clean)} tau={self.sil_tau}"
+                    f"  unsafe_tau={self.sil_unsafe_tau}",
+                    flush=True,
+                )
+
+        # Online buffer HER + potential-based goal shaping (PUFFER_HER=1).
+        # Defaults are conservative after v1 NaN collapse (ratio 0.8 / shaping 0.05).
+        self.her_enabled = str(os.environ.get("PUFFER_HER", "0") or "0").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self.her_ratio = float(os.environ.get("PUFFER_HER_RATIO", "0.25") or "0.25")
+        self.goal_shaping = float(os.environ.get("PUFFER_GOAL_SHAPING", "0.01") or "0.01")
+        # When hard_seg is available, only relabel hard failed segments (default on).
+        self.her_hard_only = str(os.environ.get("PUFFER_HER_HARD_ONLY", "1") or "1").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self.her_goal_reward = 1.0
+        self.her_goal_radius = 2.5
+        self.her_pose_limit = float(os.environ.get("PUFFER_HER_POSE_LIMIT", "5000") or "5000")
+        self.her_rel_goal_clip = float(os.environ.get("PUFFER_HER_REL_CLIP", "1.0") or "1.0")
+        self.her_disabled_runtime = False
+        self.her_nan_trips = 0
+        driver = getattr(vecenv, "driver_env", None)
+        if driver is not None:
+            self.her_goal_reward = float(getattr(driver, "reward_goal", 1.0) or 1.0)
+            self.her_goal_radius = float(getattr(driver, "goal_radius", 2.5) or 2.5)
+        self.her_ego = None
+        self.her_heading = None
+        self.her_goal = None
+        self._her_stats = None
+        if self.her_enabled:
+            self.her_ego = torch.zeros(segments, rollout_horizon, 2, device=device)
+            self.her_heading = torch.zeros(segments, rollout_horizon, 2, device=device)
+            self.her_goal = torch.zeros(segments, rollout_horizon, 2, device=device)
+            print(
+                "HER on"
+                f"  ratio={self.her_ratio} shaping={self.goal_shaping}"
+                f"  hard_only={int(self.her_hard_only)}"
+                f"  pose_lim={self.her_pose_limit} rel_clip={self.her_rel_goal_clip}"
+                f"  goal_r={self.her_goal_radius} reward={self.her_goal_reward}",
+                flush=True,
+            )
 
         # LSTM
         if config["use_rnn"]:
@@ -225,6 +420,13 @@ class PuffeRL:
         # Initializations
         self.config = config
         self.vecenv = vecenv
+        self.drive_diag = None
+        if os.getenv("DRIVE_SIL_METRICS", "0") == "1" and hasattr(vecenv, "drive_keys"):
+            from pufferlib.sil_diagnostics import DriveDiagnostics
+            self.drive_diag = DriveDiagnostics(
+                total_agents, self.rewards, self.sil_capacity if self.sil_enabled else 0,
+                max(1, int(os.getenv("DRIVE_GRAD_INTERVAL", "100"))))
+
         self.epoch = 0
         self.global_step = 0
         self.last_log_step = 0
@@ -265,6 +467,203 @@ class PuffeRL:
 
         return (self.global_step - self.last_log_step) / (time.time() - self.last_log_time)
 
+    def _her_pose_views(self):
+        """Return (ego_xy, heading, goal_xy) as (N,2) float32 views, or (None,)*3."""
+        vec = self.vecenv
+        ego = getattr(vec, "her_ego_xy", None)
+        if ego is None:
+            driver = getattr(vec, "driver_env", None)
+            if driver is not None:
+                ego = getattr(driver, "her_ego_xy", None)
+                heading = getattr(driver, "her_ego_heading", None)
+                goal = getattr(driver, "her_goal_xy", None)
+            else:
+                heading = goal = None
+        else:
+            heading = getattr(vec, "her_ego_heading", None)
+            goal = getattr(vec, "her_goal_xy", None)
+        if ego is None or heading is None or goal is None:
+            return None, None, None
+        return (
+            np.asarray(ego, dtype=np.float32).reshape(-1, 2),
+            np.asarray(heading, dtype=np.float32).reshape(-1, 2),
+            np.asarray(goal, dtype=np.float32).reshape(-1, 2),
+        )
+
+    def _apply_her(self):
+        """Future-state HER on failed segments, then goal-distance shaping + logprob refresh."""
+        if self.her_disabled_runtime:
+            self._her_stats = {
+                "her_seg_frac": 0.0,
+                "her_goal_hits": 0.0,
+                "goal_shaping_mean": 0.0,
+            }
+            return
+
+        device = self.config["device"]
+        gamma = float(self.config["gamma"])
+        masks = self.masks
+        rewards = self.rewards
+        ego = self.her_ego
+        heading = self.her_heading
+        pose_ok = (
+            torch.isfinite(ego).all(dim=-1)
+            & torch.isfinite(heading).all(dim=-1)
+            & (ego.abs().amax(dim=-1) < self.her_pose_limit)
+            & (heading.norm(dim=-1) > 0.1)
+        )
+        seg_success = (rewards > self.route_threshold).any(dim=1)
+        failed = ~seg_success
+        if self.her_hard_only and self.hard_seg is not None:
+            failed = failed & (self.hard_seg > 0)
+        # Need at least one valid pose timestep to pick a future goal.
+        failed = failed & pose_ok.any(dim=1)
+        n_failed = int(failed.sum().item())
+        her_idx = failed.new_zeros(failed.shape, dtype=torch.bool)
+        her_goal_hits = 0
+        if n_failed > 0 and self.her_ratio > 0:
+            fail_ids = failed.nonzero(as_tuple=False).view(-1)
+            n_relabel = max(1, int(round(self.her_ratio * n_failed)))
+            n_relabel = min(n_relabel, n_failed)
+            pick = fail_ids[torch.randperm(n_failed, device=device)[:n_relabel]]
+
+            T = rewards.shape[1]
+            # Sample future index k only among valid+masked steps.
+            cand = (masks[pick] > 0) & pose_ok[pick]
+            cand_count = cand.sum(dim=1)
+            usable = cand_count > 0
+            if usable.any():
+                pick = pick[usable]
+                cand = cand[usable]
+                cand_count = cand_count[usable]
+                # Inverse-CDF sample over the True entries of cand.
+                u = torch.rand(pick.numel(), device=device) * cand_count.float()
+                # Prefix counts -> first index where prefix > u
+                prefix = torch.cumsum(cand.float(), dim=1)
+                k = (prefix > u[:, None]).float().argmax(dim=1).long()
+                her_idx[pick] = True
+                batch_ix = torch.arange(pick.numel(), device=device)
+                new_goal = ego[pick, k]  # (B, 2)
+
+                ego_b = ego[pick]
+                head_b = heading[pick]
+                goal_b = new_goal[:, None, :].expand(-1, T, -1)
+                dx = goal_b[..., 0] - ego_b[..., 0]
+                dy = goal_b[..., 1] - ego_b[..., 1]
+                cos_h = head_b[..., 0]
+                sin_h = head_b[..., 1]
+                rel_x = torch.clamp(dx * cos_h + dy * sin_h, -1.0 / 0.005, 1.0 / 0.005)
+                rel_y = torch.clamp(-dx * sin_h + dy * cos_h, -1.0 / 0.005, 1.0 / 0.005)
+                rel_obs_x = torch.clamp(rel_x * 0.005, -self.her_rel_goal_clip, self.her_rel_goal_clip)
+                rel_obs_y = torch.clamp(rel_y * 0.005, -self.her_rel_goal_clip, self.her_rel_goal_clip)
+                # Only rewrite live+valid timesteps; leave dead/invalid obs alone.
+                rewrite = (masks[pick] > 0) & pose_ok[pick]
+                self.observations[pick, :, 4] = torch.where(
+                    rewrite, rel_obs_x, self.observations[pick, :, 4]
+                )
+                self.observations[pick, :, 5] = torch.where(
+                    rewrite, rel_obs_y, self.observations[pick, :, 5]
+                )
+                self.her_goal[pick] = torch.where(rewrite.unsqueeze(-1), goal_b, self.her_goal[pick])
+
+                dist = torch.sqrt(torch.clamp(dx * dx + dy * dy, min=0.0))
+                within = (dist < self.her_goal_radius) & rewrite
+                any_hit = within.any(dim=1)
+                first = within.float().argmax(dim=1)
+                first = torch.where(any_hit, first, k)
+                her_goal_hits = int(any_hit.sum().item())
+
+                r_seg = rewards[pick].clone()
+                r_seg = torch.where(r_seg > 0, torch.zeros_like(r_seg), r_seg)
+                r_seg[batch_ix, first] = torch.clamp(
+                    r_seg[batch_ix, first] + self.her_goal_reward, -1.0, 1.0
+                )
+                t_idx = torch.arange(T, device=device)[None, :].expand(pick.numel(), -1)
+                after = t_idx > first[:, None]
+                at = t_idx == first[:, None]
+                self.terminals[pick] = torch.where(
+                    at | after, torch.ones_like(self.terminals[pick]), self.terminals[pick]
+                )
+                self.masks[pick] = torch.where(after, torch.zeros_like(self.masks[pick]), self.masks[pick])
+                r_seg = torch.where(after, torch.zeros_like(r_seg), r_seg)
+                rewards[pick] = torch.nan_to_num(r_seg, nan=0.0, posinf=1.0, neginf=-1.0)
+                self.values[pick] = self.values[pick] * self.masks[pick]
+
+        # Potential-based shaping only on HER-relabeled segments with valid poses.
+        shaping_mean = 0.0
+        if self.goal_shaping != 0.0 and her_idx.any():
+            ego_h = ego[her_idx]
+            goal_h = self.her_goal[her_idx]
+            mask_h = self.masks[her_idx]
+            pose_h = pose_ok[her_idx]
+            dx = goal_h[..., 0] - ego_h[..., 0]
+            dy = goal_h[..., 1] - ego_h[..., 1]
+            dist = torch.sqrt(torch.clamp(dx * dx + dy * dy, min=0.0) + 1e-8)
+            dist = torch.nan_to_num(dist, nan=0.0, posinf=0.0, neginf=0.0)
+            d_t = dist[:, :-1]
+            d_tp1 = dist[:, 1:]
+            live = (mask_h[:, :-1] > 0) & (mask_h[:, 1:] > 0) & pose_h[:, :-1] & pose_h[:, 1:]
+            shape = (d_t - gamma * d_tp1) * self.goal_shaping
+            shape = torch.clamp(shape, -abs(self.goal_shaping), abs(self.goal_shaping))
+            shape = torch.where(live, shape, torch.zeros_like(shape))
+            self.rewards[her_idx, :-1] = self.rewards[her_idx, :-1] + shape
+            if live.any():
+                shaping_mean = float(shape[live].mean().item())
+
+        self.rewards = torch.nan_to_num(self.rewards, nan=0.0, posinf=1.0, neginf=-1.0)
+        self.values = torch.nan_to_num(self.values, nan=0.0, posinf=0.0, neginf=0.0)
+        self.logprobs = torch.nan_to_num(self.logprobs, nan=0.0, posinf=0.0, neginf=-20.0)
+
+        if her_idx.any():
+            self._her_refresh_logprobs_values(her_idx.nonzero(as_tuple=False).view(-1))
+
+        self._her_stats = {
+            "her_seg_frac": float(her_idx.float().mean().item()) if her_idx.numel() else 0.0,
+            "her_goal_hits": float(her_goal_hits),
+            "goal_shaping_mean": shaping_mean,
+        }
+
+    def _her_refresh_logprobs_values(self, seg_idx):
+        """Recompute behavior logprobs/values on HER-relabeled observations."""
+        if seg_idx.numel() == 0:
+            return
+        config = self.config
+        device = config["device"]
+        chunk = max(1, min(int(self.minibatch_segments), int(seg_idx.numel())))
+        with torch.no_grad(), self.amp_context:
+            for start in range(0, seg_idx.numel(), chunk):
+                idx = seg_idx[start : start + chunk]
+                mb_obs = torch.nan_to_num(self.observations[idx], nan=0.0, posinf=1.0, neginf=-1.0)
+                # Keep rel_goal channels in the same box as the env obs space.
+                mb_obs[..., 4:6] = torch.clamp(mb_obs[..., 4:6], -self.her_rel_goal_clip, self.her_rel_goal_clip)
+                mb_actions = self.actions[idx]
+                if not config["use_rnn"]:
+                    flat_obs = mb_obs.reshape(-1, *self.vecenv.single_observation_space.shape)
+                    flat_act = (
+                        mb_actions.reshape(-1, *mb_actions.shape[2:])
+                        if mb_actions.ndim > 2
+                        else mb_actions.reshape(-1)
+                    )
+                    state = dict(action=flat_act, lstm_h=None, lstm_c=None)
+                    logits, values = self.policy(flat_obs.to(device), state)
+                    _, logprobs, _ = pufferlib.pytorch.sample_logits(logits, action=flat_act)
+                    self.logprobs[idx] = torch.nan_to_num(
+                        logprobs.reshape(idx.numel(), -1), nan=0.0, posinf=0.0, neginf=-20.0
+                    )
+                    self.values[idx] = (
+                        torch.nan_to_num(values.reshape(idx.numel(), -1), nan=0.0) * self.masks[idx]
+                    )
+                else:
+                    state = dict(action=mb_actions, lstm_h=None, lstm_c=None)
+                    logits, values = self.policy(mb_obs.to(device), state)
+                    _, logprobs, _ = pufferlib.pytorch.sample_logits(logits, action=mb_actions)
+                    self.logprobs[idx] = torch.nan_to_num(
+                        logprobs.reshape(self.logprobs[idx].shape), nan=0.0, posinf=0.0, neginf=-20.0
+                    )
+                    self.values[idx] = (
+                        torch.nan_to_num(values.reshape(self.values[idx].shape), nan=0.0) * self.masks[idx]
+                    )
+
     def _publish_plr_values(self, value):
         driver = getattr(self.vecenv, "driver_env", None)
         if driver is None or getattr(driver, "map_score", None) != "max_mc":
@@ -281,6 +680,16 @@ class PuffeRL:
             "scores": np.asarray(info["_plr_scores"], dtype=np.float64),
             "seen": np.asarray(info["_plr_seen"], dtype=bool),
         }
+        if "_plr_temperature" in info:
+            state["temperature"] = float(info["_plr_temperature"])
+            state["staleness_coef"] = float(info["_plr_staleness_coef"])
+            state["score_aggregate"] = str(info["_plr_score_aggregate"])
+            state["score_transform"] = str(info.get("_plr_score_transform", "rank"))
+            state["invert_scores"] = bool(info.get("_plr_invert_scores", False))
+        if "_plr_visits" in info:
+            state["visits"] = np.asarray(info["_plr_visits"], dtype=np.int64)
+        if "_plr_sample_weights" in info:
+            state["sample_weights"] = np.asarray(info["_plr_sample_weights"], dtype=np.float64)
         if "_plr_fail_ema" in info and "_plr_coll_ema" in info and "_plr_outcome_n" in info:
             state["fail_ema"] = np.asarray(info["_plr_fail_ema"], dtype=np.float64)
             state["coll_ema"] = np.asarray(info["_plr_coll_ema"], dtype=np.float64)
@@ -293,6 +702,9 @@ class PuffeRL:
     def evaluate(self):
         profile = self.profile
         epoch = self.epoch
+        self.vecenv.train_epoch = int(epoch)
+        total_epochs = int(self.total_epochs) if self.total_epochs else 1
+        self.vecenv.train_total_epochs = total_epochs
         profile("eval", epoch)
         profile("eval_misc", epoch, nest=True)
 
@@ -305,6 +717,10 @@ class PuffeRL:
                 self.lstm_c[k] = torch.zeros(self.lstm_c[k].shape, device=device)
 
         self.full_rows = 0
+        if self.clean_goal_priority:
+            self.clean_gate.zero_()
+        if self.hard_seg is not None:
+            self.hard_seg.zero_()
         while self.full_rows < self.segments:
             profile("env", epoch)
             o, r, d, t, info, env_id, mask = self.vecenv.recv()
@@ -312,6 +728,12 @@ class PuffeRL:
             profile("eval_misc", epoch)
             env_id = slice(env_id[0], env_id[-1] + 1)
 
+            if self.drive_diag is not None:
+                start = int(self.ep_indices[env_id.start].item())
+                self.drive_diag.observe(
+                    env_id, slice(start, start + env_id.stop - env_id.start),
+                    int(self.ep_lengths[env_id.start].item()), self.vecenv.drive_keys[env_id],
+                    r, d, t, self.sil_tau)
             self.global_step += int(mask.sum())
 
             profile("eval_copy", epoch)
@@ -364,6 +786,43 @@ class PuffeRL:
 
                 valid = (~self.agent_dead[env_id]).float()
                 self.masks[batch_rows, l] = valid
+
+                if self.clean_goal_priority:
+                    rows = self.ep_indices[env_id]
+                    alive = valid.bool()
+                    s = self.clean_surv[env_id]
+                    r_step = r.reshape(-1)
+                    done = done_mask.reshape(-1).float()
+                    pos = torch.sigmoid(self.clean_beta * (r_step - self.clean_tau))
+                    stay = torch.sigmoid(self.clean_beta * (r_step + self.clean_tau))
+                    c_step = torch.where(alive, pos * s, torch.zeros_like(s))
+                    self.clean_gate[rows] = torch.maximum(self.clean_gate[rows], c_step)
+                    s_next = (1.0 - done) * s * stay + done
+                    self.clean_surv[env_id] = torch.where(alive, s_next, s)
+
+                if self.hard_seg is not None:
+                    hard_view = getattr(self.vecenv, "hard_agents", None)
+                    if hard_view is None:
+                        driver = getattr(self.vecenv, "driver_env", None)
+                        hard_view = getattr(driver, "hard_agents", None) if driver is not None else None
+                    if hard_view is not None:
+                        rows = self.ep_indices[env_id]
+                        hard_np = np.asarray(hard_view).reshape(-1)[env_id]
+                        self.hard_seg[rows] = torch.as_tensor(hard_np, device=device, dtype=self.hard_seg.dtype)
+
+                if self.her_enabled:
+                    ego_np, head_np, goal_np = self._her_pose_views()
+                    if ego_np is not None:
+                        rows = batch_rows
+                        self.her_ego[rows, l] = torch.as_tensor(
+                            ego_np[env_id], device=device, dtype=self.her_ego.dtype
+                        )
+                        self.her_heading[rows, l] = torch.as_tensor(
+                            head_np[env_id], device=device, dtype=self.her_heading.dtype
+                        )
+                        self.her_goal[rows, l] = torch.as_tensor(
+                            goal_np[env_id], device=device, dtype=self.her_goal.dtype
+                        )
 
                 # Mark agents dead for all future timesteps in this segment
                 self.agent_dead[env_id] = self.agent_dead[env_id] | terminal_flag.bool()
@@ -432,17 +891,103 @@ class PuffeRL:
         # Force dones=1 for invalid timesteps so advantage propagation is cut
         self.terminals[self.masks == 0] = 1.0
 
+        if self.her_enabled and not self.her_disabled_runtime:
+            self._apply_her()
+
         self.perc_transitions_trained_on = self.masks.mean().item()
 
         # Reset agent_dead for next rollout
         self.agent_dead.zero_()
 
-        # # TEMP
-        # self.masks.fill_(1.0)
-        # self.perc_transitions_trained_on = 1.0
-
         profile.end()
         return self.stats
+
+    def _sil_ingest(self, advantages):
+        """Push positive-advantage transitions from good segments into the SIL buffer."""
+        if not self.sil_enabled or self.sil_obs is None:
+            return
+        with torch.no_grad():
+            returns = advantages + self.values
+            live = self.masks > 0.5
+            pos = advantages > 0
+            seg_ok = torch.ones(self.segments, device=advantages.device, dtype=torch.bool)
+            if self.sil_hard_only and self.hard_seg is not None:
+                seg_ok = seg_ok & (self.hard_seg > 0.5)
+            if self.sil_goal_only or self.sil_clean:
+                seg_ok = seg_ok & (self.rewards >= self.sil_tau).any(dim=1)
+            if self.sil_clean:
+                seg_ok = seg_ok & ~((self.rewards <= self.sil_unsafe_tau).any(dim=1))
+            sel = seg_ok[:, None] & live & pos
+            if not sel.any():
+                return
+            obs = self.observations[sel]
+            actions = self.actions[sel]
+            rets = returns[sel].float()
+            n = int(rets.shape[0])
+            # Cap a single ingest so one lucky batch cannot dominate the ring.
+            max_push = min(n, max(self.sil_batch * 4, 1))
+            pick = None
+            if n > max_push:
+                pick = torch.randperm(n, device=rets.device)[:max_push]
+                obs, actions, rets = obs[pick], actions[pick], rets[pick]
+                n = max_push
+            cap = self.sil_capacity
+            ptr = self.sil_ptr
+            if self.drive_diag is not None:
+                self.drive_diag.ingest(sel, pick, ptr)
+            if ptr + n <= cap:
+                self.sil_obs[ptr : ptr + n] = obs
+                self.sil_actions[ptr : ptr + n] = actions
+                self.sil_returns[ptr : ptr + n] = rets
+            else:
+                first = cap - ptr
+                self.sil_obs[ptr:] = obs[:first]
+                self.sil_actions[ptr:] = actions[:first]
+                self.sil_returns[ptr:] = rets[:first]
+                rest = n - first
+                self.sil_obs[:rest] = obs[first:]
+                self.sil_actions[:rest] = actions[first:]
+                self.sil_returns[:rest] = rets[first:]
+            self.sil_ptr = (ptr + n) % cap
+            self.sil_size = min(cap, self.sil_size + n)
+            if self._sil_stats is not None:
+                self._sil_stats["ingest"] += n
+
+    def _sil_aux_loss(self):
+        """Oh et al. SIL: -(R-V)_+ logπ + (1/2)((R-V)_+)^2 on replayed successes."""
+        zero = self.rewards.new_zeros(())
+        if not self.sil_enabled or self.sil_size <= 0:
+            return zero, zero, 0
+        n = min(self.sil_batch, self.sil_size)
+        idx = torch.randint(0, self.sil_size, (n,), device=self.sil_returns.device)
+        obs = self.sil_obs[idx]
+        actions = self.sil_actions[idx]
+        ret = self.sil_returns[idx]
+        # Treat each transition as TT=1 so LSTM starts from zero state.
+        obs_b = obs.unsqueeze(1)
+        act_b = actions.unsqueeze(1)
+        state = dict(lstm_h=None, lstm_c=None)
+        logits, values = self.policy(obs_b, state)
+        _, logprob, _ = pufferlib.pytorch.sample_logits(logits, action=act_b)
+        logprob = logprob.reshape(n)
+        values = values.reshape(n)
+        delta = ret - values
+        mask = delta > 0
+        n_pos = int(mask.sum().item())
+        if n_pos <= 0:
+            return zero, zero, 0
+        w = delta[mask]
+        # Detach weights for the policy term (standard SIL); value uses (R-V)_+.
+        if self.drive_diag is not None:
+            self.drive_diag.replay(self.epoch, idx, mask, -w.detach() * logprob[mask], self.policy)
+        pi_loss = -(w.detach() * logprob[mask]).mean()
+        v_loss = 0.5 * (w.pow(2)).mean()
+        if self._sil_stats is not None:
+            self._sil_stats["loss_pi"] += float(pi_loss.detach())
+            self._sil_stats["loss_v"] += float(v_loss.detach())
+            self._sil_stats["n_pos"] += n_pos
+            self._sil_stats["n"] += 1
+        return pi_loss, v_loss, n_pos
 
     @record
     def train(self):
@@ -452,12 +997,16 @@ class PuffeRL:
         losses = defaultdict(float)
         config = self.config
         device = config["device"]
+        if self.clean_goal_priority:
+            self._clean_stats = defaultdict(float)
+        if self.hard_seg is not None:
+            self._hard_stats = defaultdict(float)
+        if self.sil_enabled:
+            self._sil_stats = defaultdict(float)
 
-        b0 = config["prio_beta0"]
         a = config["prio_alpha"]
         clip_coef = config["clip_coef"]
         vf_clip = config["vf_clip_coef"]
-        anneal_beta = b0 + (1 - b0) * a * self.epoch / self.total_epochs
         self.ratio[:] = 1
 
         for mb in range(self.total_minibatches):
@@ -477,20 +1026,129 @@ class PuffeRL:
                 config["vtrace_rho_clip"],
                 config["vtrace_c_clip"],
             )
+            if mb == 0 and self.sil_enabled:
+                self._sil_ingest(advantages)
 
             profile("train_copy", epoch)
             adv = advantages.abs().sum(axis=1)
             prio_weights = torch.nan_to_num(adv**a, 0, 0, 0)
-            prio_probs = (prio_weights + 1e-6) / (prio_weights.sum() + 1e-6)
+            base_weights = prio_weights
+            if self.clean_goal_priority:
+                # Minority side of this batch. c_bar high -> boost failures.
+                # c_bar low -> boost clean goals. Tied batch leaves |A|^alpha.
+                c = self.clean_gate
+                c_bar = c.mean()
+                boost = torch.exp(2.0 * self.clean_kappa * (0.5 - c_bar) * (c - c_bar))
+                prio_weights = base_weights * boost
+            # Goal hit / collision signal in this segment (r>0 success, r<0 failure).
+            seg_success = (self.rewards > self.route_threshold).any(dim=1)
+            seg_fail = (self.rewards < -self.route_threshold).any(dim=1)
+            seg_outcome = seg_success | seg_fail
+            hard_boost_mask = None
+            if self.hard_car_boost > 1.0 and self.hard_seg is not None:
+                # Explicit fail_cars.npz slot upweight on top of |A|^alpha (/ clean).
+                hard_boost_mask = self.hard_seg > 0.5
+                if self.hard_car_boost_mode == "success":
+                    hard_boost_mask = hard_boost_mask & seg_success
+                elif self.hard_car_boost_mode == "outcome":
+                    hard_boost_mask = hard_boost_mask & seg_outcome
+                elif self.hard_car_boost_mode in ("goal_hit", "clean_goal"):
+                    # Dense progress stays below tau; sparse goal (+1) clears it.
+                    seg_goal = (self.rewards >= self.hard_car_boost_tau).any(dim=1)
+                    hard_boost_mask = hard_boost_mask & seg_goal
+                    if self.hard_car_boost_mode == "clean_goal":
+                        seg_unsafe = (self.rewards <= self.hard_car_boost_unsafe_tau).any(dim=1)
+                        hard_boost_mask = hard_boost_mask & (~seg_unsafe)
+                if hard_boost_mask.any():
+                    prio_weights = prio_weights.clone()
+                    prio_weights[hard_boost_mask] = prio_weights[hard_boost_mask] * self.hard_car_boost
+            if self.hard_car_only and self.hard_seg is not None:
+                # Drop normal cars from the sampling distribution entirely.
+                hard_only_mask = self.hard_seg > 0.5
+                if hard_only_mask.any():
+                    prio_weights = prio_weights.clone()
+                    prio_weights[~hard_only_mask] = 0.0
+                    prio_probs = prio_weights / prio_weights.sum().clamp_min(1e-12)
+                else:
+                    # Rare: no hard rows in buffer; fall back to full |A|^alpha.
+                    prio_probs = (prio_weights + 1e-6) / (prio_weights.sum() + 1e-6)
+            else:
+                prio_probs = (prio_weights + 1e-6) / (prio_weights.sum() + 1e-6)
             idx = torch.multinomial(prio_probs, self.minibatch_segments)
-            mb_prio = (self.segments * prio_probs[idx, None]) ** -anneal_beta
+            if self.clean_goal_priority:
+                # Fail share of learning: segments with clean_gate <= 0.5.
+                fail_mask = c <= 0.5
+                base_probs = (base_weights + 1e-6) / (base_weights.sum() + 1e-6)
+                buf_frac = fail_mask.float().mean()
+                base_mass = base_probs[fail_mask].sum() if fail_mask.any() else base_probs.new_zeros(())
+                prio_mass = prio_probs[fail_mask].sum() if fail_mask.any() else prio_probs.new_zeros(())
+                sample_frac = (c[idx] <= 0.5).float().mean()
+                boost_clean = boost[~fail_mask].mean() if (~fail_mask).any() else boost.new_ones(())
+                boost_fail = boost[fail_mask].mean() if fail_mask.any() else boost.new_ones(())
+                self._clean_stats["fail_buf_frac"] += buf_frac.item()
+                self._clean_stats["fail_base_mass"] += float(base_mass)
+                self._clean_stats["fail_prio_mass"] += float(prio_mass)
+                self._clean_stats["fail_sample_frac"] += sample_frac.item()
+                self._clean_stats["c_bar"] += c_bar.item()
+                self._clean_stats["boost_clean"] += float(boost_clean)
+                self._clean_stats["boost_fail"] += float(boost_fail)
+                self._clean_stats["n"] += 1
+            if self.hard_seg is not None:
+                # Hard fail66 cars: presence vs |A| vs (optional hard boost) sample share.
+                hard = self.hard_seg > 0.5
+                hard_ok = hard & seg_success
+                hard_out = hard & seg_outcome
+                other = ~hard
+                # base = |A|^alpha only (before clean / hard boost)
+                base_probs = (base_weights + 1e-6) / (base_weights.sum() + 1e-6)
+                buf_frac = hard.float().mean()
+                base_mass = base_probs[hard].sum() if hard.any() else base_probs.new_zeros(())
+                prio_mass = prio_probs[hard].sum() if hard.any() else prio_probs.new_zeros(())
+                sample_frac = (self.hard_seg[idx] > 0.5).float().mean()
+                hard_adv = adv[hard].mean() if hard.any() else adv.new_zeros(())
+                other_adv = adv[other].mean() if other.any() else adv.new_ones(())
+                ok_buf = hard_ok.float().mean()
+                ok_base = base_probs[hard_ok].sum() if hard_ok.any() else base_probs.new_zeros(())
+                ok_prio = prio_probs[hard_ok].sum() if hard_ok.any() else prio_probs.new_zeros(())
+                ok_sample = (hard_ok[idx]).float().mean()
+                out_buf = hard_out.float().mean()
+                out_base = base_probs[hard_out].sum() if hard_out.any() else base_probs.new_zeros(())
+                out_prio = prio_probs[hard_out].sum() if hard_out.any() else prio_probs.new_zeros(())
+                out_sample = (hard_out[idx]).float().mean()
+                # Undiscounted segment return (sum of r over rollout_horizon), hard vs normal.
+                seg_ret = self.rewards.sum(dim=1)
+                hard_ret = seg_ret[hard]
+                other_ret = seg_ret[other]
+                self._hard_stats["buf_frac"] += buf_frac.item()
+                self._hard_stats["base_mass"] += float(base_mass)
+                self._hard_stats["prio_mass"] += float(prio_mass)
+                self._hard_stats["sample_frac"] += sample_frac.item()
+                self._hard_stats["adv_mean"] += float(hard_adv)
+                self._hard_stats["other_adv_mean"] += float(other_adv)
+                self._hard_stats["success_buf_frac"] += float(ok_buf)
+                self._hard_stats["success_base_mass"] += float(ok_base)
+                self._hard_stats["success_prio_mass"] += float(ok_prio)
+                self._hard_stats["success_sample_frac"] += float(ok_sample)
+                self._hard_stats["outcome_buf_frac"] += float(out_buf)
+                self._hard_stats["outcome_base_mass"] += float(out_base)
+                self._hard_stats["outcome_prio_mass"] += float(out_prio)
+                self._hard_stats["outcome_sample_frac"] += float(out_sample)
+                self._hard_stats["ret_hard_mean"] += float(hard_ret.mean()) if hard_ret.numel() else 0.0
+                self._hard_stats["ret_hard_std"] += float(hard_ret.std(unbiased=False)) if hard_ret.numel() else 0.0
+                self._hard_stats["ret_normal_mean"] += float(other_ret.mean()) if other_ret.numel() else 0.0
+                self._hard_stats["ret_normal_std"] += float(other_ret.std(unbiased=False)) if other_ret.numel() else 0.0
+                if hard_boost_mask is not None:
+                    buf_hits = int(hard_boost_mask.sum().item())
+                    sample_hits = int(hard_boost_mask[idx].sum().item())
+                    self._hard_stats["boost_buf_hits"] += buf_hits
+                    self._hard_stats["boost_sample_hits"] += sample_hits
+                    self.hard_boost_sample_hits_total += sample_hits
+                self._hard_stats["n"] += 1
             mb_obs = self.observations[idx]
             mb_actions = self.actions[idx]
             mb_logprobs = self.logprobs[idx]
             mb_rewards = self.rewards[idx]
             mb_terminals = self.terminals[idx]
-            mb_truncations = self.truncations[idx]
-            mb_ratio = self.ratio[idx]
             mb_values = self.values[idx]
             mb_returns = advantages[idx] + mb_values
             mb_advantages = advantages[idx]
@@ -556,8 +1214,14 @@ class PuffeRL:
             v_loss_clipped = (v_clipped - mb_returns) ** 2
             v_loss = 0.5 * (torch.max(v_loss_unclipped, v_loss_clipped) * mb_masks).sum() / valid_count
 
-            # Entropy loss
-            entropy_loss = (entropy.reshape(mb_masks.shape) * mb_masks).sum() / valid_count
+            # Entropy loss (optional hard-slot upweight via PUFFER_HARD_ENT_MULT)
+            entropy_terms = entropy.reshape(mb_masks.shape) * mb_masks
+            if self.hard_ent_mult > 1.0 and self.hard_seg is not None:
+                hard_mb = (self.hard_seg[idx] > 0.5).to(entropy_terms.dtype)
+                ent_w = 1.0 + (self.hard_ent_mult - 1.0) * hard_mb
+                entropy_loss = (entropy_terms * ent_w[:, None]).sum() / valid_count
+            else:
+                entropy_loss = entropy_terms.sum() / valid_count
 
             # Store masked ratio for vtrace importance weights; dead steps should not
             # influence future advantage estimates
@@ -566,8 +1230,6 @@ class PuffeRL:
 
             with torch.no_grad():
                 # KL and clipfrac diagnostics — exclude dead timesteps
-                masked_logratio = logratio * mb_masks
-                masked_ratio = ratio * mb_masks
                 old_approx_kl = ((-logratio) * mb_masks).sum() / valid_count
                 approx_kl = (((ratio - 1) - logratio) * mb_masks).sum() / valid_count
                 clipfrac = (((ratio - 1.0).abs() > config["clip_coef"]) * mb_masks).sum() / valid_count
@@ -638,20 +1300,6 @@ class PuffeRL:
                     logits=human_logits, action=human_actions
                 )
 
-                with torch.no_grad():
-                    # Policy actions and corresponding entropy at human observations
-                    policy_actions, _, policy_entropy = pufferlib.pytorch.sample_logits(human_logits)
-
-                    # Estimate how off-policy the human observations are relative to the on-policy samples.
-                    # The assumption is that if the human observations are very off-policy,
-                    # then the entropy of sampled actions conditioned on the human observation is higher than
-                    # the entropy at the on-policy collected observations, since the policy is more uncertain about which action to take.
-                    _, human_log_prob_obs, human_entropy_obs = pufferlib.pytorch.sample_logits(logits=human_logits)
-
-                    relative_entropy = human_entropy_obs.mean() - entropy.mean()
-                    logratio_human_data = human_log_prob_obs - mb_logprobs[: human_log_prob_obs.shape[0], 0]
-                    human_obs_importance = logratio_human_data.exp()
-
                 # Average and clip
                 human_log_prob = torch.clamp(human_log_prob, -15, 0)
                 reg_loss = -human_log_prob.mean()
@@ -660,13 +1308,45 @@ class PuffeRL:
                 unweighted_reg_loss = torch.tensor(0.0, device=device)
                 reg_loss = torch.tensor(0.0, device=device)
 
+            sil_pi_loss = torch.tensor(0.0, device=device)
+            sil_v_loss = torch.tensor(0.0, device=device)
+            if self.sil_enabled and self.sil_size > 0:
+                sil_pi_loss, sil_v_loss, _ = self._sil_aux_loss()
+
             # Compute total loss
-            loss = pg_loss + config["vf_coef"] * v_loss - config["ent_coef"] * entropy_loss + reg_loss
+            loss = (
+                pg_loss
+                + config["vf_coef"] * v_loss
+                - config["ent_coef"] * entropy_loss
+                + reg_loss
+                + self.sil_coef * sil_pi_loss
+                + self.sil_vf_coef * sil_v_loss
+            )
             # loss = reg_loss
             self.amp_context.__enter__()  # TODO: AMP needs some debugging
 
             # This breaks vloss clipping?
             self.values[idx] = newvalue.detach().float()
+
+            # NaN/Inf guard: skip the step and (for HER runs) disable further relabeling.
+            if not torch.isfinite(loss):
+                self.her_nan_trips += 1
+                print(
+                    f"WARN non-finite loss at epoch={epoch} mb={mb} "
+                    f"pg={float(pg_loss) if torch.isfinite(pg_loss) else 'nan'} "
+                    f"v={float(v_loss) if torch.isfinite(v_loss) else 'nan'} "
+                    f"trips={self.her_nan_trips}",
+                    flush=True,
+                )
+                self.optimizer.zero_grad(set_to_none=True)
+                if self.her_enabled and not self.her_disabled_runtime:
+                    self.her_disabled_runtime = True
+                    print("HER disabled for remainder of run after non-finite loss", flush=True)
+                    try:
+                        self.save_checkpoint()
+                    except Exception as e:
+                        print(f"nan_guard checkpoint failed: {e}", flush=True)
+                continue
 
             # Logging
             profile("train_misc", epoch)
@@ -678,13 +1358,33 @@ class PuffeRL:
             losses["clipfrac"] += clipfrac.item() / self.total_minibatches
             losses["importance"] += (ratio * mb_masks).sum().item() / valid_count.item() / self.total_minibatches
             losses["reg_loss"] += unweighted_reg_loss / self.total_minibatches
+            if self.sil_enabled:
+                losses["sil_pi_loss"] += float(sil_pi_loss.detach()) / self.total_minibatches
+                losses["sil_v_loss"] += float(sil_v_loss.detach()) / self.total_minibatches
 
             # Learn on accumulated minibatches
             profile("learn", epoch)
             loss.backward()
             if (mb + 1) % self.accumulate_minibatches == 0:
                 torch.nn.utils.clip_grad_norm_(self.policy.parameters(), config["max_grad_norm"])
-                self.optimizer.step()
+                # Extra safety: skip optimizer step if any grad is non-finite.
+                grads_ok = True
+                for p in self.policy.parameters():
+                    if p.grad is not None and not torch.isfinite(p.grad).all():
+                        grads_ok = False
+                        break
+                if grads_ok:
+                    self.optimizer.step()
+                else:
+                    self.her_nan_trips += 1
+                    print(
+                        f"WARN non-finite grad at epoch={epoch} mb={mb}; skip step "
+                        f"trips={self.her_nan_trips}",
+                        flush=True,
+                    )
+                    if self.her_enabled and not self.her_disabled_runtime:
+                        self.her_disabled_runtime = True
+                        print("HER disabled for remainder of run after non-finite grad", flush=True)
                 self.optimizer.zero_grad()
 
         # Reprioritize experience
@@ -697,9 +1397,104 @@ class PuffeRL:
         var_y = y_true.var()
         explained_var = torch.nan if var_y == 0 else 1 - (y_true - y_pred).var() / var_y
         losses["explained_variance"] = explained_var.item()
+        if self.clean_goal_priority:
+            losses["clean_gate_mean"] = self.clean_gate.mean().item()
+            losses["clean_gate_max"] = self.clean_gate.max().item()
+            n = max(self._clean_stats.get("n", 0), 1)
+            buf_frac = self._clean_stats["fail_buf_frac"] / n
+            sample_frac = self._clean_stats["fail_sample_frac"] / n
+            base_mass = self._clean_stats["fail_base_mass"] / n
+            prio_mass = self._clean_stats["fail_prio_mass"] / n
+            losses["clean_c_bar"] = self._clean_stats["c_bar"] / n
+            losses["fail_buf_frac"] = buf_frac
+            losses["fail_sample_frac"] = sample_frac
+            losses["fail_base_mass"] = base_mass
+            losses["fail_prio_mass"] = prio_mass
+            losses["fail_mass_uplift"] = (prio_mass / max(base_mass, 1e-8)) if base_mass > 0 else 1.0
+            losses["fail_sample_uplift"] = (sample_frac / max(buf_frac, 1e-8)) if buf_frac > 0 else 1.0
+            losses["clean_boost_clean"] = self._clean_stats["boost_clean"] / n
+            losses["clean_boost_fail"] = self._clean_stats["boost_fail"] / n
+        if self.hard_seg is not None and self._hard_stats is not None:
+            n = max(self._hard_stats.get("n", 0), 1)
+            buf_frac = self._hard_stats["buf_frac"] / n
+            sample_frac = self._hard_stats["sample_frac"] / n
+            base_mass = self._hard_stats["base_mass"] / n
+            prio_mass = self._hard_stats["prio_mass"] / n
+            hard_adv = self._hard_stats["adv_mean"] / n
+            other_adv = self._hard_stats["other_adv_mean"] / n
+            losses["hard_buf_frac"] = buf_frac
+            losses["hard_uniform_mass"] = buf_frac  # counterfactual uniform share
+            losses["hard_sample_frac"] = sample_frac
+            losses["hard_base_mass"] = base_mass
+            losses["hard_prio_mass"] = prio_mass
+            losses["hard_mass_uplift"] = (prio_mass / max(base_mass, 1e-8)) if base_mass > 0 else 1.0
+            losses["hard_sample_uplift"] = (sample_frac / max(buf_frac, 1e-8)) if buf_frac > 0 else 1.0
+            losses["hard_adv_mean"] = hard_adv
+            losses["hard_other_adv_mean"] = other_adv
+            losses["hard_adv_ratio"] = hard_adv / max(other_adv, 1e-8)
+            ok_buf = self._hard_stats["success_buf_frac"] / n
+            ok_sample = self._hard_stats["success_sample_frac"] / n
+            ok_base = self._hard_stats["success_base_mass"] / n
+            ok_prio = self._hard_stats["success_prio_mass"] / n
+            losses["hard_success_buf_frac"] = ok_buf
+            losses["hard_success_sample_frac"] = ok_sample
+            losses["hard_success_base_mass"] = ok_base
+            losses["hard_success_prio_mass"] = ok_prio
+            losses["hard_success_mass_uplift"] = (ok_prio / max(ok_base, 1e-8)) if ok_base > 0 else 1.0
+            losses["hard_success_sample_uplift"] = (ok_sample / max(ok_buf, 1e-8)) if ok_buf > 0 else 1.0
+            out_buf = self._hard_stats["outcome_buf_frac"] / n
+            out_sample = self._hard_stats["outcome_sample_frac"] / n
+            out_base = self._hard_stats["outcome_base_mass"] / n
+            out_prio = self._hard_stats["outcome_prio_mass"] / n
+            losses["hard_outcome_buf_frac"] = out_buf
+            losses["hard_outcome_sample_frac"] = out_sample
+            losses["hard_outcome_base_mass"] = out_base
+            losses["hard_outcome_prio_mass"] = out_prio
+            losses["hard_outcome_mass_uplift"] = (out_prio / max(out_base, 1e-8)) if out_base > 0 else 1.0
+            losses["hard_outcome_sample_uplift"] = (out_sample / max(out_buf, 1e-8)) if out_buf > 0 else 1.0
+            # Segment return mean/std in the rollout buffer (not full-episode return).
+            losses["hard_ret_mean"] = self._hard_stats["ret_hard_mean"] / n
+            losses["hard_ret_std"] = self._hard_stats["ret_hard_std"] / n
+            losses["normal_ret_mean"] = self._hard_stats["ret_normal_mean"] / n
+            losses["normal_ret_std"] = self._hard_stats["ret_normal_std"] / n
+            losses["hard_normal_ret_gap"] = losses["hard_ret_mean"] - losses["normal_ret_mean"]
+            if self.hard_car_only:
+                losses["hard_car_only"] = 1.0
+            if self.hard_car_boost > 1.0:
+                losses["hard_car_boost"] = self.hard_car_boost
+                # 0=all, 1=success, 2=outcome, 3=goal_hit, 4=clean_goal
+                losses["hard_car_boost_mode"] = {
+                    "all": 0.0,
+                    "success": 1.0,
+                    "outcome": 2.0,
+                    "goal_hit": 3.0,
+                    "clean_goal": 4.0,
+                }[self.hard_car_boost_mode]
+                losses["hard_car_boost_tau"] = self.hard_car_boost_tau
+                # Absolute counts: buf = boosted segments in rollout; sample = drawn per minibatch.
+                losses["hard_boost_buf_hits"] = self._hard_stats["boost_buf_hits"] / n
+                losses["hard_boost_sample_hits"] = self._hard_stats["boost_sample_hits"] / n
+                losses["hard_boost_sample_hits_epoch"] = self._hard_stats["boost_sample_hits"]
+                losses["hard_boost_sample_hits_total"] = float(self.hard_boost_sample_hits_total)
+            if self.hard_ent_mult > 1.0:
+                losses["hard_ent_mult"] = self.hard_ent_mult
+
+        if self.sil_enabled and self._sil_stats is not None:
+            n = max(self._sil_stats.get("n", 0), 1)
+            losses["sil_coef"] = self.sil_coef
+            losses["sil_vf_coef"] = self.sil_vf_coef
+            losses["sil_buffer"] = float(self.sil_size)
+            losses["sil_ingest"] = float(self._sil_stats.get("ingest", 0))
+            losses["sil_n_pos"] = self._sil_stats.get("n_pos", 0) / n
+
+        if self.her_enabled and self._her_stats is not None:
+            losses["her_seg_frac"] = self._her_stats["her_seg_frac"]
+            losses["her_goal_hits"] = self._her_stats["her_goal_hits"]
+            losses["goal_shaping_mean"] = self._her_stats["goal_shaping_mean"]
+            losses["her_disabled"] = 1.0 if self.her_disabled_runtime else 0.0
+            losses["her_nan_trips"] = float(self.her_nan_trips)
 
         profile.end()
-        logs = None
         self.epoch += 1
         done_training = self.global_step >= config["total_timesteps"]
 
@@ -749,8 +1544,16 @@ class PuffeRL:
                 self.eval_stats.update(eval_statistics)
                 del self.evaluator
 
+        track_every = int(os.environ.get("PLR_TRACK_EVERY", "100") or "0")
+        eval_interval = int(self.config["eval"]["eval_interval"])
+        saved_this_epoch = self.epoch % eval_interval == 0 or done_training
+        if track_every > 0 and self.epoch > 0 and self.epoch % track_every == 0 and not saved_this_epoch:
+            track_state = collect_train_plr_state(self.vecenv, self._plr_worker_states)
+            if track_state is not None:
+                self._save_plr_buffer(track_state)
+
         if done_training or self.global_step == 0 or time.time() > self.last_log_time + 0.25:
-            logs = self.mean_and_log()
+            self.mean_and_log()
             self.losses = losses
             self.print_dashboard()
             self.stats = defaultdict(list)
@@ -767,10 +1570,16 @@ class PuffeRL:
 
     def mean_and_log(self):
         config = self.config
+        failed_counts = self.stats.get("failed/n", [])
         for k in list(self.stats.keys()):
             v = self.stats[k]
             try:
-                v = np.mean(v)
+                if k == "failed/n":
+                    v = np.sum(v)
+                elif k.startswith("failed/"):
+                    v = np.average(v, weights=failed_counts)
+                else:
+                    v = np.mean(v)
             except:
                 del self.stats[k]
 
@@ -793,12 +1602,14 @@ class PuffeRL:
             "epoch": int(dist_sum(self.epoch, device)),
             "learning_rate": self.optimizer.param_groups[0]["lr"],
             "ent_coef": ent_coef,
-            **{f"environment/{k}": v for k, v in self.stats.items()},
+            **{(k if k.startswith("failed/") else f"environment/{k}"): v for k, v in self.stats.items()},
             **{f"losses/{k}": v for k, v in self.losses.items()},
             **{f"performance/{k}": v["elapsed"] for k, v in self.profile},
             "data/anchor_entropy": self.data.get("data/anchor_entropy", 0),
         }
 
+        if self.drive_diag is not None:
+            logs.update(self.drive_diag.report(self.sil_size, self.sil_actions))
         if self.eval_stats:
             logs.update(self.eval_stats)
             self.eval_stats = {}
@@ -876,7 +1687,7 @@ class PuffeRL:
         os.rename(state_path + ".tmp", state_path)
 
         # Upload checkpoint to wandb
-        if isinstance(self.logger, WandbLogger):
+        if isinstance(self.logger, WandbLogger) and os.getenv("PUFFER_UPLOAD_MODELS", "1") == "1":
             import wandb
 
             artifact = wandb.Artifact(
@@ -906,12 +1717,16 @@ class PuffeRL:
             epoch=payload_epoch,
             global_step=payload_step,
         )
-        return save_plr_state(
+        latest = save_plr_state(
             os.path.join(out_dir, "plr_state.latest.npz"),
             plr_state,
             epoch=payload_epoch,
             global_step=payload_step,
         )
+        stats = append_sampling_track(out_dir, plr_state, epoch=payload_epoch, global_step=payload_step)
+        if stats:
+            self.eval_stats.update(stats)
+        return latest
 
     def _export_to_bin(self):
         """Export latest checkpoint to .bin for rendering."""
@@ -1205,7 +2020,6 @@ def downsample(arr, m):
     if m == 0:
         return [arr[-1]]
 
-    orig_arr = arr
     last = arr[-1]
     arr = arr[:-1]
     arr = np.array(arr)
@@ -1288,6 +2102,9 @@ class WandbLogger:
         self.wandb.log(logs, step=step)
 
     def close(self, model_path):
+        if os.getenv("PUFFER_UPLOAD_MODELS", "1") != "1":
+            self.wandb.finish()
+            return
         artifact = self.wandb.Artifact(self.run_id, type="model")
         artifact.add_file(model_path)
         self.wandb.run.log_artifact(artifact)
@@ -1300,8 +2117,30 @@ class WandbLogger:
         return f"{data_dir}/{model_file}"
 
 
+def _resume_trainer(pufferl, state_path):
+    """Continue a run from trainer_state.pt. The policy weights are already loaded."""
+    device = pufferl.config["device"]
+    state = torch.load(state_path, map_location=device, weights_only=False)
+    pufferl.optimizer.load_state_dict(state["optimizer_state_dict"])
+    pufferl.global_step = int(state["global_step"])
+    pufferl.epoch = int(state["update"])
+    pufferl.last_log_step = pufferl.global_step
+    if pufferl.config.get("anneal_lr"):
+        for _ in range(pufferl.epoch):
+            pufferl.scheduler.step()
+    print(
+        f"resumed at epoch {pufferl.epoch} step {pufferl.global_step} from {state_path}",
+        flush=True,
+    )
+
+
 def train(env_name, args=None, vecenv=None, policy=None, logger=None):
     args = args or load_config(env_name)
+    if env_name == "puffer_drive" and args["train"].get("seed") is not None:
+        seed = int(args["train"]["seed"])
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
 
     # Assume TorchRun DDP is used if LOCAL_RANK is set
     if "LOCAL_RANK" in os.environ:
@@ -1321,6 +2160,15 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
         args["env"]["uses_memory"] = True
         args["env"]["memory_size"] = args["train"]["rollout_horizon"]
 
+    prepared = env_name == "puffer_drive" and os.path.isfile(
+        os.path.join(args["env"]["map_dir"], "drive_manifest.json")
+    )
+    if env_name == "puffer_drive" and not prepared and not args["env"].get("fail_cars_path"):
+        path = os.getenv("FAIL_CARS_PATH") or os.path.join(args["train"]["data_dir"], "fail_cars.npz")
+        if os.path.isfile(path):
+            args["env"]["fail_cars_path"] = path
+        elif os.getenv("FAIL_CARS_PATH"):
+            raise FileNotFoundError(path)
     vecenv = vecenv or load_env(env_name, args)
     policy = policy or load_policy(args, vecenv, env_name)
 
@@ -1343,6 +2191,9 @@ def train(env_name, args=None, vecenv=None, policy=None, logger=None):
 
     train_config = dict(**args["train"], env=env_name, eval=args.get("eval", {}))
     pufferl = PuffeRL(train_config, vecenv, policy, logger, full_args=args)
+    resume_state = os.environ.get("PUFFER_RESUME_STATE", "")
+    if resume_state:
+        _resume_trainer(pufferl, resume_state)
 
     all_logs = []
     while pufferl.global_step < train_config["total_timesteps"]:
@@ -1532,7 +2383,6 @@ def verify(env_name, args=None, vecenv=None):
         # Populate inferred trajectory arrays for visualization
         driver._prepare_human_data()
 
-    num_agents = vecenv.observation_space.shape[0]
     device = args["train"]["device"]
 
     if driver.render_mode == 1:
@@ -1754,7 +2604,7 @@ def profile(args=None, env_name=None, vecenv=None, policy=None):
     with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True) as prof:
         with record_function("model_inference"):
             for _ in range(10):
-                stats = pufferl.evaluate()
+                pufferl.evaluate()
                 pufferl.train()
 
     print(prof.key_averages().table(sort_by="cuda_time_total", row_limit=10))
@@ -1827,25 +2677,19 @@ def load_policy(args, vecenv, env_name=""):
     load_id = args["load_id"]
     if load_id is not None:
         if args["neptune"]:
-            path = NeptuneLogger(args, load_id, mode="read-only").download()
+            load_path = NeptuneLogger(args, load_id, mode="read-only").download()
         elif args["wandb"]:
-            path = WandbLogger(args, load_id).download()
+            load_path = WandbLogger(args, load_id).download()
         else:
             raise pufferlib.APIUsageError("No run id provided for eval")
-
-        checkpoint = torch.load(load_path, map_location=device, weights_only=False)
-        policy.load_state_dict(_load_state_dict(checkpoint, device))
-
-    load_path = args["load_model_path"]
+    else:
+        load_path = args["load_model_path"]
     if load_path == "latest":
         load_path = max(glob.glob(f"experiments/{env_name}*.pt"), key=os.path.getctime)
 
     if load_path is not None:
         checkpoint = torch.load(load_path, map_location=device, weights_only=False)
         policy.load_state_dict(_load_state_dict(checkpoint, device))
-        # state_path = os.path.join(*load_path.split('/')[:-1], 'state.pt')
-        # optim_state = torch.load(state_path)['optimizer_state_dict']
-        # pufferl.optimizer.load_state_dict(optim_state)
 
     return policy
 
