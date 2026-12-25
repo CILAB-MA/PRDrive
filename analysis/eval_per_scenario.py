@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import re
 import sys
@@ -17,6 +18,7 @@ from per_scenario import (
     PerScenarioEvaluator,
     plot_results,
 )
+from pufferlib.ocean.benchmark.structure import EVAL_N_EPISODES
 from pufferlib import pufferl
 
 ENV_NAME = "puffer_drive"
@@ -56,6 +58,12 @@ def parse_args():
         type=int,
         default=MAX_LOCALIZED_CARS,
         help="Complete car-fails at or below this count are localized_failure; above is globally_suboptimal. return<0 is many_fail first.",
+    )
+    parser.add_argument(
+        "--n-episodes",
+        type=int,
+        default=EVAL_N_EPISODES,
+        help="Independent rolls per map. Per-car fail rates (and leftover labels) use these, not one episode.",
     )
     parser.add_argument("--plot", action="store_true", help="Write PNG figures next to the CSVs")
     parser.add_argument(
@@ -165,6 +173,20 @@ def _ckpt_stem(path):
     return os.path.splitext(os.path.basename(path))[0]
 
 
+def _jsonl_has_car_fail(path, n_episodes):
+    with open(path) as f:
+        for line in f:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            fail = row.get("fail_ema")
+            visits = row.get("outcome_n")
+            if fail is None or visits is None:
+                return False
+            return int(row.get("n_eval_episodes") or 0) >= int(n_episodes)
+    return False
+
+
 def _tag_logs(logs, checkpoint, exp_name):
     stem = _ckpt_stem(checkpoint)
     if not logs:
@@ -241,6 +263,7 @@ def main():
         success=args.success,
         max_localized_cars=args.max_localized_cars,
         sim_steps=args.sim_steps,
+        n_episodes=args.n_episodes,
     )
 
     run_hr = args.mode in ("human_replay", "both")
@@ -258,7 +281,8 @@ def main():
         + f"  map_dir={evaluator.map_dir}\n"
         f"  result_dir={result_dir}\n"
         f"  num_maps={evaluator.num_maps}  max_agents/batch={args.max_agents}\n"
-        f"  sim_steps={evaluator.sim_steps}  hr={run_hr}  sp={run_sp}  gif_failures={args.gif_failures}"
+        f"  sim_steps={evaluator.sim_steps}  n_episodes={evaluator.n_episodes}  "
+        f"hr={run_hr}  sp={run_sp}  gif_failures={args.gif_failures}"
     )
 
     all_hr = []
@@ -266,6 +290,20 @@ def main():
     for ckpt in checkpoints:
         stem = _ckpt_stem(ckpt)
         print(f"\n--- {stem} ---")
+        ckpt_dir = os.path.join(result_dir, stem)
+        jsonl = os.path.join(ckpt_dir, "map_log.jsonl")
+        if os.path.isfile(jsonl) and _jsonl_has_car_fail(jsonl, evaluator.n_episodes):
+            print(f"skip existing {jsonl}")
+            evaluator.load_logs(jsonl)
+            _tag_logs(evaluator.human_replay_stats, ckpt, args.exp_name)
+            _tag_logs(evaluator.self_play_stats, ckpt, args.exp_name)
+            if run_hr:
+                all_hr.extend(evaluator.human_replay_stats or [])
+            if run_sp:
+                all_sp.extend(evaluator.self_play_stats or [])
+            continue
+        if os.path.isfile(jsonl):
+            print(f"re-eval {jsonl}: missing per-car fail vectors")
         config["load_model_path"] = ckpt
         evaluator.human_replay_stats = None
         evaluator.self_play_stats = None

@@ -1,6 +1,9 @@
+#include <Python.h>
 #include "drive.h"
 #define Env Drive
 #define MY_SHARED
+#define MY_COHORT_LOG
+static void cohort_log(PyObject *, Drive **, int);
 #define MY_PUT
 #include "../env_binding.h"
 
@@ -65,6 +68,15 @@ static int my_put(Env *env, PyObject *args, PyObject *kwargs) {
     }
     env->terminals = PyArray_DATA(terminals);
     return 0;
+}
+
+static unsigned int excluded_mask(PyObject *kwargs, int map_id) {
+    PyObject *masks = PyDict_GetItemString(kwargs, "excluded_masks");
+    if (!masks || !PyDict_Check(masks)) return 0;
+    PyObject *key = PyLong_FromLong(map_id);
+    PyObject *value = PyDict_GetItem(masks, key);
+    Py_DECREF(key);
+    return value ? (unsigned int)PyLong_AsUnsignedLongMask(value) : 0;
 }
 
 static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
@@ -158,6 +170,8 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         env->non_sdc_controller = non_sdc_controller;
         env->non_vehicle_controller = non_vehicle_controller;
         env->init_steps = init_steps;
+        if (PyDict_GetItemString(kwargs, "early_steps"))
+            env->early_steps = unpack(kwargs, "early_steps");
         env->goal_behavior = goal_behavior;
         env->goal_target_distance = goal_target_distance;
         env->max_controlled_agents = max_controlled_agents;
@@ -165,6 +179,8 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         env->entities = load_map_binary(map_file, env);
 
         // Count the number of controllable agents in map
+        env->check_reachability = PyDict_GetItemString(kwargs, "check_reachability") == Py_True;
+        env->excluded_slots = excluded_mask(kwargs, map_id);
         set_active_agents(env);
 
         // Skip map if it doesn't contain any controllable agents
@@ -277,6 +293,7 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     OVERRIDE_FLOAT(obs_partner_noise_speed);
     OVERRIDE_FLOAT(obs_partner_noise_pos);
     OVERRIDE_FLOAT(reward_goal);
+    OVERRIDE_FLOAT(reward_goal_progress);
     OVERRIDE_INT(collision_behavior);
     OVERRIDE_INT(offroad_behavior);
     OVERRIDE_FLOAT(dt);
@@ -303,6 +320,7 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->obs_partner_noise_speed = conf.obs_partner_noise_speed;
     env->obs_partner_noise_pos = conf.obs_partner_noise_pos;
     env->reward_goal = conf.reward_goal;
+    env->reward_goal_progress = conf.reward_goal_progress;
     env->fix_rewards = conf.fix_rewards;
     env->fix_lambdas = conf.fix_lambdas;
     env->lambda_value = conf.lambda_value;
@@ -331,9 +349,58 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->num_agents = max_agents;
     env->map_name = strdup(map_file);
     env->init_steps = init_steps;
+    if (PyDict_GetItemString(kwargs, "early_steps"))
+        env->early_steps = unpack(kwargs, "early_steps");
     env->timestep = init_steps;
     env->async_resets = conf.async_resets;
+    env->her_ego_xy = NULL;
+    env->her_ego_heading = NULL;
+    env->her_goal_xy = NULL;
+    // Optional HER side-channels: contiguous float32 arrays of shape (max_agents, 2)
+    // passed as kwargs. Missing/None keeps pointers NULL (HER disabled for this env).
+    {
+        const char *her_keys[] = {"her_ego_xy", "her_ego_heading", "her_goal_xy"};
+        float **her_ptrs[] = {&env->her_ego_xy, &env->her_ego_heading, &env->her_goal_xy};
+        for (int hi = 0; hi < 3; hi++) {
+            PyObject *arr_obj = kwargs ? PyDict_GetItemString(kwargs, her_keys[hi]) : NULL;
+            if (!arr_obj || arr_obj == Py_None) {
+                continue;
+            }
+            if (!PyObject_TypeCheck(arr_obj, &PyArray_Type)) {
+                PyErr_Format(PyExc_TypeError, "%s must be a NumPy array", her_keys[hi]);
+                return -1;
+            }
+            PyArrayObject *arr = (PyArrayObject *)arr_obj;
+            if (!PyArray_ISCONTIGUOUS(arr) || PyArray_TYPE(arr) != NPY_FLOAT32) {
+                PyErr_Format(PyExc_ValueError, "%s must be contiguous float32", her_keys[hi]);
+                return -1;
+            }
+            if (PyArray_NDIM(arr) != 2 || PyArray_DIM(arr, 1) != 2) {
+                PyErr_Format(PyExc_ValueError, "%s must have shape (N, 2)", her_keys[hi]);
+                return -1;
+            }
+            if (PyArray_DIM(arr, 0) < max_agents) {
+                PyErr_Format(PyExc_ValueError, "%s first dim must be >= max_agents", her_keys[hi]);
+                return -1;
+            }
+            *her_ptrs[hi] = (float *)PyArray_DATA(arr);
+        }
+    }
+    if (PyDict_GetItemString(kwargs, "reward_route_progress"))
+        env->reward_route_progress = unpack(kwargs, "reward_route_progress");
+    env->excluded_slots = excluded_mask(kwargs, map_id);
+    env->check_reachability = PyDict_GetItemString(kwargs, "check_reachability") == Py_True;
     init(env);
+    PyObject *slots = PyDict_GetItemString(kwargs, "original_slots");
+    PyObject *failed = PyDict_GetItemString(kwargs, "failed_slots");
+    if (slots && PyList_Check(slots) && failed && PySet_Check(failed)) {
+        for (int i = 0; i < env->active_agent_count; i++) {
+            PyObject *slot = PyLong_FromLong(env->original_slot[i]);
+            env->failed_slot[i] = PySet_Contains(failed, slot) == 1;
+            PyList_Append(slots, slot);
+            Py_DECREF(slot);
+        }
+    }
     return 0;
 }
 
@@ -342,6 +409,11 @@ static int my_log(PyObject *dict, Log *log) {
     assign_to_dict(dict, "score", log->score);
     assign_to_dict(dict, "offroad_rate", log->offroad_rate);
     assign_to_dict(dict, "collision_rate", log->collision_rate);
+    assign_to_dict(dict, "initial_overlap_at_goal_rate", log->initial_overlap_at_goal_rate);
+    assign_to_dict(dict, "initial_overlap_rate", log->initial_overlap_rate);
+    assign_to_dict(dict, "initial_overlap_worsened_rate", log->initial_overlap_worsened_rate);
+    assign_to_dict(dict, "initial_overlap_unresolved_rate", log->initial_overlap_unresolved_rate);
+    assign_to_dict(dict, "initial_overlap_peak_increase_m", log->initial_overlap_peak_increase_m);
     assign_to_dict(dict, "at_fault_collision_rate", log->at_fault_collision_rate);
     assign_to_dict(dict, "episode_length", log->episode_length);
     assign_to_dict(dict, "episode_return", log->episode_return);
@@ -365,4 +437,31 @@ static int my_log(PyObject *dict, Log *log) {
     //  assign_to_dict(dict, "speed_at_goal", log->speed_at_goal);
     //   assign_to_dict(dict, "avg_displacement_error", log->avg_displacement_error);
     return 0;
+}
+
+static void cohort_log(PyObject *dict, Drive **envs, int count) {
+    Log total = {0};
+    int fields = sizeof(Log) / sizeof(float);
+    for (int i = 0; i < count; i++) {
+        Log *src = &envs[i]->failed_log;
+        for (int j = 0; j < fields; j++)
+            ((float *)&total)[j] += ((float *)src)[j];
+        *src = (Log){0};
+    }
+    float n = total.n;
+    if (!n) return;
+    for (int j = 0; j < fields; j++) ((float *)&total)[j] /= n;
+    total.n = n;
+    if (total.goals_sampled_this_episode)
+        total.completion_rate = total.goals_reached_this_episode / total.goals_sampled_this_episode;
+    PyObject *metrics = PyDict_New();
+    my_log(metrics, &total);
+    PyObject *key, *value;
+    Py_ssize_t pos = 0;
+    while (PyDict_Next(metrics, &pos, &key, &value)) {
+        PyObject *name = PyUnicode_FromFormat("failed/%U", key);
+        PyDict_SetItem(dict, name, value);
+        Py_DECREF(name);
+    }
+    Py_DECREF(metrics);
 }

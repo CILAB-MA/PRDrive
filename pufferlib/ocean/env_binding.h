@@ -638,6 +638,9 @@ static PyObject *vec_log(PyObject *self, PyObject *args) {
     // User populates dict
     my_log(dict, &aggregate);
     assign_to_dict(dict, "n", n);
+#ifdef MY_COHORT_LOG
+    cohort_log(dict, vec->envs, vec->num_envs);
+#endif
 
     return dict;
 }
@@ -674,6 +677,9 @@ static PyObject *env_log(PyObject *self, PyObject *args) {
         ((float *)&aggregate)[i] /= n;
     }
     aggregate.n = (float)env->active_agent_count;
+#ifdef MY_COHORT_LOG
+    cohort_log(dict, &env, 1);
+#endif
 
     my_log(dict, &aggregate);
 

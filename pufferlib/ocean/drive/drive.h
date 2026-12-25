@@ -227,6 +227,11 @@ struct Log {
     float goals_sampled_this_episode;
     float offroad_rate;
     float collision_rate;
+    float initial_overlap_rate;
+    float initial_overlap_at_goal_rate;
+    float initial_overlap_worsened_rate;
+    float initial_overlap_unresolved_rate;
+    float initial_overlap_peak_increase_m;
     float at_fault_collision_rate;
     float completion_rate;
     float offroad_per_agent;
@@ -297,6 +302,7 @@ struct Entity {
     float init_heading_x; // Heading at episode start
     float init_heading_y;
     float init_dist_to_goal; // Distance to goal at episode start (for progress normalization)
+    float prev_dist_to_goal; // Previous-step distance (for dense progress reward)
     int offroad_state;
     float x;
     float y;
@@ -528,14 +534,36 @@ struct GridMap {
     GridMapEntity **neighbor_cache_entities; // preallocated array to hold neighbor entities
 };
 
+typedef struct {
+    int a, b; // Entity indices, stable until the next map reset.
+    float initial_depth, peak_increase;
+    int exempt;
+} SpawnPair;
+
+typedef struct {
+    SpawnPair pairs[MAX_AGENTS * (MAX_AGENTS - 1) / 2];
+    int count;
+} SpawnContacts;
+
 struct Drive {
+    SpawnContacts *spawn_contacts;
     Client *client;
     float *observations;
     float *actions;
     float *rewards;
     unsigned char *terminals;
     unsigned char *truncations;
-    Log log;
+    // Optional HER side-channels (active_agent_count x 2 floats each). NULL = disabled.
+    float *her_ego_xy;
+    float *her_ego_heading;
+    float *her_goal_xy;
+    Log log, failed_log;
+    bool check_reachability;
+    unsigned int excluded_slots; // original controlled slots before compaction
+    int early_steps; // number of logged frames, starting at 0
+    int original_slot[MAX_AGENTS];
+    bool failed_slot[MAX_AGENTS];
+    float reward_route_progress, prev_route[MAX_AGENTS];
     Log *logs;
     int num_agents;
     int active_agent_count;
@@ -564,6 +592,7 @@ struct Drive {
     float dt;
     int fix_rewards;
     float reward_goal;
+    float reward_goal_progress; // coef * (prev_dist - dist); 0 disables
     float reward_vehicle_collision;
     float reward_offroad_collision;
     int fix_lambdas;
@@ -605,49 +634,72 @@ static void idm_reset_agent_states(Drive *env);
 static void move_idm(Drive *env, int agent_idx);
 static void move_corridor_idm(Drive *env, int agent_idx);
 
-void add_log(Drive *env) {
+static void accumulate_log(Drive *env, Log *out, bool failed_only) {
+    const SpawnContacts *sc = env->spawn_contacts;
+    if (sc && sc->count) {
+        // Log per affected agent. One agent can start inside multiple boxes.
+        for (int i = 0; i < env->active_agent_count; ++i) {
+            if (failed_only && !env->failed_slot[i]) continue;
+            int id = env->active_agent_indices[i];
+            int affected = 0, unresolved = 0;
+            float peak = 0.0f;
+            for (int k = 0; k < sc->count; ++k) {
+                const SpawnPair *p = &sc->pairs[k];
+                if (p->a != id && p->b != id) continue;
+                affected = 1;
+                unresolved |= p->exempt;
+                peak = fmaxf(peak, p->peak_increase);
+            }
+            out->initial_overlap_rate += affected;
+            out->initial_overlap_unresolved_rate += unresolved;
+            out->initial_overlap_worsened_rate += peak > 0.05f;
+            out->initial_overlap_peak_increase_m += peak;
+        }
+    }
     for (int i = 0; i < env->active_agent_count; i++) {
+        if (failed_only && !env->failed_slot[i]) continue;
         Entity *e = &env->entities[env->active_agent_indices[i]];
 
-        env->log.goals_reached_this_episode += e->goals_reached_this_episode;
-        env->log.goals_sampled_this_episode += e->goals_sampled_this_episode;
-        env->log.offroad_rate += env->logs[i].offroad_rate;
-        env->log.collision_rate += env->logs[i].collision_rate;
-        env->log.offroad_per_agent += env->logs[i].offroad_per_agent;
-        env->log.collisions_per_agent += env->logs[i].collisions_per_agent;
-        env->log.at_fault_collision_rate += env->logs[i].at_fault_collision_rate;
-        env->log.rear_collision_rate += env->logs[i].rear_collision_rate; // NEW
+        out->goals_reached_this_episode += e->goals_reached_this_episode;
+        out->goals_sampled_this_episode += e->goals_sampled_this_episode;
+        out->offroad_rate += env->logs[i].offroad_rate;
+        out->collision_rate += env->logs[i].collision_rate;
+        out->initial_overlap_at_goal_rate += env->logs[i].initial_overlap_at_goal_rate;
+        out->offroad_per_agent += env->logs[i].offroad_per_agent;
+        out->collisions_per_agent += env->logs[i].collisions_per_agent;
+        out->at_fault_collision_rate += env->logs[i].at_fault_collision_rate;
+        out->rear_collision_rate += env->logs[i].rear_collision_rate; // NEW
 
-        // Delta-V rollup: sum across agents, then divide by env->log.n at
+        // Delta-V rollup: sum across agents, then divide by out->n at
         // analysis time to get the mean. We also flag the 1-mph (0.447 m/s)
         // bucket per-agent so the aggregate is the fraction of agents whose
         // worst collision was below the threshold (Waymo's reporting style).
-        env->log.delta_v_sum += env->logs[i].delta_v_sum;
-        env->log.delta_v_count += env->logs[i].delta_v_count;
-        if (env->logs[i].delta_v_max > env->log.delta_v_max) {
-            env->log.delta_v_max = env->logs[i].delta_v_max;
+        out->delta_v_sum += env->logs[i].delta_v_sum;
+        out->delta_v_count += env->logs[i].delta_v_count;
+        if (env->logs[i].delta_v_max > out->delta_v_max) {
+            out->delta_v_max = env->logs[i].delta_v_max;
         }
         if (env->logs[i].delta_v_count > 0.0f && env->logs[i].delta_v_max < 0.447f) {
-            env->log.delta_v_under_1mph += 1.0f;
+            out->delta_v_under_1mph += 1.0f;
         }
 
         // Route progress ratio
         if (env->logs[i].route_progress > 0.0f) {
             // Already set to 1.0 because agent reached goal
-            env->log.route_progress += env->logs[i].route_progress;
+            out->route_progress += env->logs[i].route_progress;
         } else {
             // Agent timed out without reaching goal: compute from final position
             float unused_lateral = 0.0f, unused_long = 0.0f, unused_disp = 0.0f;
-            env->log.route_progress += compute_route_progress_and_errors(e, e->x, e->y, env->init_steps, env->timestep,
+            out->route_progress += compute_route_progress_and_errors(e, e->x, e->y, env->init_steps, env->timestep,
                                                                          &unused_lateral, &unused_long, &unused_disp);
         }
 
         if (env->logs[i].l2_samples > 0.0f) {
-            env->log.lateral_error_avg += env->logs[i].lateral_error_avg / env->logs[i].l2_samples;
-            env->log.longitudinal_error_avg += env->logs[i].longitudinal_error_avg / env->logs[i].l2_samples;
+            out->lateral_error_avg += env->logs[i].lateral_error_avg / env->logs[i].l2_samples;
+            out->longitudinal_error_avg += env->logs[i].longitudinal_error_avg / env->logs[i].l2_samples;
         }
         if (env->logs[i].displacement_samples > 0.0f) {
-            env->log.displacement_error_avg += env->logs[i].displacement_error_avg / env->logs[i].displacement_samples;
+            out->displacement_error_avg += env->logs[i].displacement_error_avg / env->logs[i].displacement_samples;
         }
 
         float frac_goal_reached = e->goals_reached_this_episode / e->goals_sampled_this_episode;
@@ -656,24 +708,29 @@ void add_log(Drive *env) {
             threshold = (e->goals_sampled_this_episode - 1.0f) / e->goals_sampled_this_episode;
         }
         if (frac_goal_reached >= threshold && !e->failure_before_goal) {
-            env->log.score += 1.0f;
+            out->score += 1.0f;
         }
         if (!e->failure_before_goal && frac_goal_reached < 1.0f) {
-            env->log.dnf_rate += 1.0f;
+            out->dnf_rate += 1.0f;
         }
-        env->log.speed_at_goal += env->logs[i].speed_at_goal;
-        env->log.episode_length += env->logs[i].episode_length;
-        env->log.episode_return += env->logs[i].episode_return;
+        out->speed_at_goal += env->logs[i].speed_at_goal;
+        out->episode_length += env->logs[i].episode_length;
+        out->episode_return += env->logs[i].episode_return;
 
-        env->log.active_agent_count += env->active_agent_count;
-        env->log.expert_static_agent_count += env->expert_static_agent_count;
-        env->log.static_agent_count += env->static_agent_count;
+        out->active_agent_count += env->active_agent_count;
+        out->expert_static_agent_count += env->expert_static_agent_count;
+        out->static_agent_count += env->static_agent_count;
         int total = env->active_agent_count + env->static_agent_count;
-        env->log.perc_controlled += (float)env->active_agent_count / (float)total;
-        env->log.perc_other += (float)env->static_agent_count / (float)total;
-        env->log.n += 1;
+        out->perc_controlled += (float)env->active_agent_count / (float)total;
+        out->perc_other += (float)env->static_agent_count / (float)total;
+        out->n += 1;
     }
 }
+void add_log(Drive *env) {
+    accumulate_log(env, &env->log, false);
+    accumulate_log(env, &env->failed_log, true);
+}
+
 void init_action_space() {
     // Classic discrete action space
     float accel_step = (ACCEL_MAX - ACCEL_MIN) / (NUM_ACCEL_BINS - 1);
@@ -1320,6 +1377,76 @@ int check_aabb_collision(Entity *car1, Entity *car2) {
     return 1; // Collision
 }
 
+// Minimum translation along the four separating axes, in metres.
+// Exact contact eligibility uses the same SAT as normal collision detection.
+static float spawn_depth(const Entity *a, const Entity *b) {
+    float depth = INFINITY;
+    float x = b->x - a->x, y = b->y - a->y;
+    for (int i = 0; i < 4; ++i) {
+        const Entity *e = i < 2 ? a : b;
+        float u = i % 2 ? -e->heading_y : e->heading_x;
+        float v = i % 2 ? e->heading_x : e->heading_y;
+        float spans = a->length * fabsf(u*a->heading_x + v*a->heading_y)
+                    + a->width  * fabsf(v*a->heading_x - u*a->heading_y)
+                    + b->length * fabsf(u*b->heading_x + v*b->heading_y)
+                    + b->width  * fabsf(v*b->heading_x - u*b->heading_y);
+        depth = fminf(depth, 0.5f*spans - fabsf(u*x + v*y));
+    }
+    return fmaxf(depth, 0.0f);
+}
+
+static int spawn_touching(Entity *a, Entity *b) {
+    if (a->removed || b->removed || a->x == INVALID_POSITION || b->x == INVALID_POSITION)
+        return 0;
+    float x = b->x - a->x, y = b->y - a->y;
+    return x*x + y*y <= 225.0f && check_aabb_collision(a, b);
+}
+
+static void capture_spawn_contacts(Drive *env) {
+    SpawnContacts *sc = env->spawn_contacts;
+    if (!sc) return;
+    sc->count = 0;
+    int n = env->active_agent_count;
+    for (int i = 0; i < n; ++i) {
+        int a = env->active_agent_indices[i];
+        for (int j = i+1; j < n+env->static_agent_count && j < MAX_AGENTS; ++j) {
+            int b = j < n ? env->active_agent_indices[j] : env->static_agent_indices[j-n];
+            Entity *ea = &env->entities[a], *eb = &env->entities[b];
+            if (ea->type == PEDESTRIAN && (j >= n || eb->type == PEDESTRIAN)) continue;
+            if (!spawn_touching(ea, eb)) continue;
+            float depth = spawn_depth(ea, eb);
+            if (depth > 0.0f)
+                sc->pairs[sc->count++] = (SpawnPair){a,b,depth,0.0f,1};
+        }
+    }
+}
+
+// Run once after all agents move, even when another contact is found first.
+static void update_spawn_contacts(Drive *env) {
+    SpawnContacts *sc = env->spawn_contacts;
+    if (!sc) return;
+    for (int k = 0; k < sc->count; ++k) {
+        SpawnPair *p = &sc->pairs[k];
+        if (!p->exempt) continue;
+        Entity *a = &env->entities[p->a], *b = &env->entities[p->b];
+        if (!spawn_touching(a,b)) {
+            p->exempt = 0;
+            continue;
+        }
+        p->peak_increase = fmaxf(p->peak_increase, spawn_depth(a,b) - p->initial_depth);
+    }
+}
+
+static int is_spawn_contact(const Drive *env, int a, int b) {
+    const SpawnContacts *sc = env->spawn_contacts;
+    if (!sc) return 0;
+    for (int k = 0; k < sc->count; ++k) {
+        const SpawnPair *p = &sc->pairs[k];
+        if (p->exempt && ((p->a == a && p->b == b) || (p->a == b && p->b == a))) return 1;
+    }
+    return 0;
+}
+
 int collision_check(Drive *env, int agent_idx) {
     Entity *agent = &env->entities[agent_idx];
 
@@ -1356,6 +1483,7 @@ int collision_check(Drive *env, int agent_idx) {
         if (dist > 225.0f)
             continue;
         if (check_aabb_collision(agent, entity)) {
+            if (is_spawn_contact(env, agent_idx, index)) continue;
             car_collided_with_index = index;
             break;
         }
@@ -1571,6 +1699,76 @@ static int resolve_agent_controller(Drive *env, int agent_idx, int is_active, in
     return requested_controller;
 }
 
+// Conservative upper bound for 110 delta_local steps, dt=0.1, radius=2.5.
+// Allow arbitrary turns, so only reject goals beyond even this optimistic bound.
+static bool unreachable_10k(const Entity *e) {
+    if (!e->traj_valid[0] || !(e->width > 0 && e->length > 0) ||
+        !isfinite(e->traj_heading[0]) || !isfinite(e->traj_vx[0]) || !isfinite(e->traj_vy[0]))
+        return true;
+    double distance = hypot(e->goal_position_x-e->traj_x[0], e->goal_position_y-e->traj_y[0]);
+    if (!isfinite(distance)) return true;
+    if (distance <= 200.0) return false;
+    double dx = hypot(e->traj_vx[0], e->traj_vy[0]) * 0.1;
+    double reach = 2.5;
+    for (int step = 0; step < 110; step++) {
+        dx = fmax(dx - 0.08, fmin(DELTA_MAX_DX, dx + 0.08));
+        reach += hypot(dx, DELTA_MAX_DY);
+    }
+    return distance > reach + 0.05;
+}
+
+// Check all pairs before removal so later contacts in a chain still count.
+static void filter_logged_contacts(Drive *env, int *active, int *background, int *expert) {
+    int na = env->active_agent_count, n = env->num_actors;
+    int ids[MAX_AGENTS];
+    bool drop[MAX_AGENTS] = {0};
+    Entity pose[MAX_AGENTS] = {0};
+    for (int i = 0; i < n; i++)
+        ids[i] = i < na ? active[i] : background[i-na];
+    for (int t = 0; t < env->early_steps; t++) {
+        for (int i = 0; i < n; i++) {
+            Entity *e = &env->entities[ids[i]], *p = &pose[i];
+            p->removed = t >= e->array_size || !e->traj_valid[t];
+            if (p->removed) continue;
+            p->x = e->traj_x[t];
+            p->y = e->traj_y[t];
+            p->heading_x = cosf(e->traj_heading[t]);
+            p->heading_y = sinf(e->traj_heading[t]);
+            p->length = e->length;
+            p->width = e->width;
+            for (int j = 0; j < i; j++)
+                if (spawn_touching(p, &pose[j])) drop[i] = drop[j] = true;
+        }
+    }
+    int a = 0, b = 0, k = 0;
+    for (int i = 0; i < n; i++) {
+        Entity *e = &env->entities[ids[i]];
+        if (drop[i] || (i < na && ((env->excluded_slots & (1u << i)) ||
+                                   (env->check_reachability && unreachable_10k(e))))) {
+            e->active_agent = 0;
+            continue;
+        }
+        if (i < na && a < env->num_agents) {
+            env->original_slot[a] = i;
+            active[a++] = ids[i];
+        } else {
+            if (i < na) {
+                e->active_agent = 0;
+                e->controller = resolve_agent_controller(env, ids[i], 0, 1);
+            }
+            background[b++] = ids[i];
+            if (e->controller == CONTROLLER_REPLAY) {
+                expert[k++] = ids[i];
+                e->mark_as_expert = 1;
+            }
+        }
+    }
+    env->active_agent_count = a;
+    env->static_agent_count = b;
+    env->expert_static_agent_count = k;
+    env->num_actors = a + b;
+}
+
 void set_active_agents(Drive *env) {
 
     // Initialize
@@ -1587,11 +1785,13 @@ void set_active_agents(Drive *env) {
         env->num_agents = MAX_AGENTS;
     }
 
+    bool filter = (env->early_steps || env->excluded_slots) && env->init_steps == 0 &&
+                  (env->control_mode == CONTROL_AGENTS || env->control_mode == CONTROL_VEHICLES);
     int control_limit;
     if (env->control_mode == CONTROL_MIXED_PLAY) {
         control_limit = MIN(env->max_controlled_agents, env->num_agents);
     } else {
-        control_limit = env->num_agents;
+        control_limit = filter ? MAX_AGENTS : env->num_agents;
     }
 
     // SDC-only modes: only the SDC is active; all other valid agents replay
@@ -1599,15 +1799,37 @@ void set_active_agents(Drive *env) {
     bool sdc_only_mode =
         (env->control_mode == CONTROL_SDC_ONLY || env->control_mode == CONTROL_INFERRED_EXPERT_ACTIONS);
 
-    // If we have a SDC index (WOMD), initialize it first:
+    // The SDC used to be inserted before the distance and expert checks, then
+    // skipped by the loop below. It now uses the same should_control_agent
+    // rule as every other car. SDC-only modes still keep it, because that
+    // function returns true for the SDC there.
     int sdc_index = env->sdc_track_index;
 
     if (sdc_index >= 0) {
-        active_agent_indices[0] = sdc_index;
-        env->num_actors++;
-        env->active_agent_count++;
-        env->entities[sdc_index].active_agent = 1;
-        env->entities[sdc_index].controller = resolve_agent_controller(env, sdc_index, 1, 0);
+        int control_sdc = should_control_agent(env, sdc_index, control_limit);
+        if (control_sdc) {
+            active_agent_indices[0] = sdc_index;
+            env->num_actors++;
+            env->active_agent_count++;
+            env->entities[sdc_index].active_agent = 1;
+            env->entities[sdc_index].controller = resolve_agent_controller(env, sdc_index, 1, 0);
+        } else if (env->init_mode != INIT_ONLY_CONTROLLABLE_AGENTS) {
+            static_agent_indices[env->static_agent_count] = sdc_index;
+            env->static_agent_count++;
+            env->num_actors++;
+            env->entities[sdc_index].active_agent = 0;
+            int requested_controller =
+                env->entities[sdc_index].type == VEHICLE ? env->non_sdc_controller : env->non_vehicle_controller;
+            int replay_by_default = env->entities[sdc_index].mark_as_expert != 0 ||
+                                    env->active_agent_count >= control_limit ||
+                                    (sdc_only_mode && requested_controller == CONTROLLER_POLICY);
+            env->entities[sdc_index].controller = resolve_agent_controller(env, sdc_index, 0, replay_by_default);
+            if (env->entities[sdc_index].controller == CONTROLLER_REPLAY) {
+                expert_static_agent_indices[env->expert_static_agent_count] = sdc_index;
+                env->expert_static_agent_count++;
+                env->entities[sdc_index].mark_as_expert = 1;
+            }
+        }
     }
 
     // Iterate through entities to find agents to create and/or control
@@ -1669,6 +1891,9 @@ void set_active_agents(Drive *env) {
         }
     }
 
+    for (int i = 0; i < env->active_agent_count; i++) env->original_slot[i] = i;
+    if (filter)
+        filter_logged_contacts(env, active_agent_indices, static_agent_indices, expert_static_agent_indices);
     // Set up initial active agents
     env->active_agent_indices = (int *)malloc(env->active_agent_count * sizeof(int));
     env->static_agent_indices = (int *)malloc(env->static_agent_count * sizeof(int));
@@ -1743,6 +1968,8 @@ void remove_bad_trajectories(Drive *env) {
 }
 
 void init(Drive *env) {
+    const char *mode = getenv("PUFFER_INITIAL_OVERLAP");
+    env->spawn_contacts = mode && !strcmp(mode, "1") ? calloc(1, sizeof(SpawnContacts)) : NULL;
     env->human_agent_idx = 0;
     env->timestep = 0;
     env->idm_map = NULL;
@@ -1778,6 +2005,8 @@ void init(Drive *env) {
 void close_client(Client *client);
 
 void c_close(Drive *env) {
+    free(env->spawn_contacts);
+    env->spawn_contacts = NULL;
     if (env->client != NULL) {
         close_client(env->client);
         env->client = NULL;
@@ -2258,6 +2487,19 @@ void compute_observations(Drive *env) {
         // Other ego features
         obs[4] = rel_goal_x * 0.005f;
         obs[5] = rel_goal_y * 0.005f;
+        // HER pose side-channels (local map frame; same as obs/goal math)
+        if (env->her_ego_xy) {
+            env->her_ego_xy[2 * i] = ego_entity->x;
+            env->her_ego_xy[2 * i + 1] = ego_entity->y;
+        }
+        if (env->her_ego_heading) {
+            env->her_ego_heading[2 * i] = cos_heading;
+            env->her_ego_heading[2 * i + 1] = sin_heading;
+        }
+        if (env->her_goal_xy) {
+            env->her_goal_xy[2 * i] = ego_entity->goal_position_x;
+            env->her_goal_xy[2 * i + 1] = ego_entity->goal_position_y;
+        }
         obs[6] = signed_speed / MAX_SPEED;
         obs[7] = ego_entity->width / MAX_VEH_WIDTH;
         obs[8] = ego_entity->length / MAX_VEH_LEN;
@@ -2456,6 +2698,7 @@ void c_reset(Drive *env) {
     env->timestep = env->init_steps;
     set_start_position(env);
     idm_reset_agent_states(env);
+    capture_spawn_contacts(env);
     for (int x = 0; x < env->active_agent_count; x++) {
         env->logs[x] = (Log){0};
         int agent_idx = env->active_agent_indices[x];
@@ -2471,10 +2714,12 @@ void c_reset(Drive *env) {
             env->entities[agent_idx].goal_position_y = env->entities[agent_idx].init_goal_y;
         }
 
+        env->prev_route[x] = 0.0f;
         // Snapshot initial distance to goal for progress normalization
         env->entities[agent_idx].init_dist_to_goal =
             relative_distance_2d(env->entities[agent_idx].x, env->entities[agent_idx].y,
                                  env->entities[agent_idx].goal_position_x, env->entities[agent_idx].goal_position_y);
+        env->entities[agent_idx].prev_dist_to_goal = env->entities[agent_idx].init_dist_to_goal;
         // Also snapshot start position/heading (set_start_position already ran, but
         // reset clears logs after set_start_position, so capture here too)
         env->entities[agent_idx].init_x = env->entities[agent_idx].x;
@@ -2665,6 +2910,7 @@ void c_step(Drive *env) {
         }
     }
 
+    update_spawn_contacts(env);
     // Compute rewards
     for (int i = 0; i < env->active_agent_count; i++) {
         int agent_idx = env->active_agent_indices[i];
@@ -2717,6 +2963,22 @@ void c_step(Drive *env) {
             relative_distance_2d(env->entities[agent_idx].x, env->entities[agent_idx].y,
                                  env->entities[agent_idx].goal_position_x, env->entities[agent_idx].goal_position_y);
 
+        // Dense progress: reward getting closer to the goal (meters closed * coef).
+        if (env->reward_goal_progress != 0.0f && !agent_is_done && !env->entities[agent_idx].removed) {
+            float prev = env->entities[agent_idx].prev_dist_to_goal;
+            float r_prog = (prev - distance_to_goal) * env->reward_goal_progress;
+            float lim = fabsf(env->reward_goal_progress) * 5.0f; // clamp ~5m step
+            if (r_prog > lim)
+                r_prog = lim;
+            if (r_prog < -lim)
+                r_prog = -lim;
+            env->rewards[i] += r_prog;
+            env->logs[i].episode_return += r_prog;
+            env->entities[agent_idx].prev_dist_to_goal = distance_to_goal;
+        } else {
+            env->entities[agent_idx].prev_dist_to_goal = distance_to_goal;
+        }
+
         float current_speed = sqrtf(env->entities[agent_idx].vx * env->entities[agent_idx].vx +
                                     env->entities[agent_idx].vy * env->entities[agent_idx].vy);
 
@@ -2726,6 +2988,14 @@ void c_step(Drive *env) {
 
         if (within_distance && within_speed && !env->entities[agent_idx].current_goal_reached) {
             float r_goal = env->entities[agent_idx].reward_goal_cond;
+            const SpawnContacts *contacts = env->spawn_contacts;
+            if (contacts) {
+                for (int j = 0; j < contacts->count; ++j) {
+                    const SpawnPair *pair = &contacts->pairs[j];
+                    if (pair->exempt && (pair->a == agent_idx || pair->b == agent_idx))
+                        env->logs[i].initial_overlap_at_goal_rate = 1.0f;
+                }
+            }
             env->rewards[i] += r_goal;
             env->logs[i].episode_return += r_goal;
             env->entities[agent_idx].goals_reached_this_episode += 1.0f;
@@ -2735,6 +3005,9 @@ void c_step(Drive *env) {
             if (env->goal_behavior == GOAL_GENERATE_NEW) {
                 sample_new_goal(env, agent_idx);
                 env->entities[agent_idx].current_goal_reached = 0;
+                env->entities[agent_idx].prev_dist_to_goal = relative_distance_2d(
+                    env->entities[agent_idx].x, env->entities[agent_idx].y, env->entities[agent_idx].goal_position_x,
+                    env->entities[agent_idx].goal_position_y);
             }
         }
 
@@ -2742,9 +3015,15 @@ void c_step(Drive *env) {
         if (!agent_is_done && !env->entities[agent_idx].removed) {
 
             float lateral_err = 0.0f, long_err = 0.0f, disp_err = 0.0f;
-            compute_route_progress_and_errors(&env->entities[agent_idx], env->entities[agent_idx].x,
+            float route = compute_route_progress_and_errors(&env->entities[agent_idx], env->entities[agent_idx].x,
                                               env->entities[agent_idx].y, env->init_steps, env->timestep, &lateral_err,
                                               &long_err, &disp_err);
+            if (env->reward_route_progress != 0.0f) {
+                float bonus = env->reward_route_progress * (route - env->prev_route[i]);
+                env->prev_route[i] = route;
+                env->rewards[i] += bonus;
+                env->logs[i].episode_return += bonus;
+            }
             env->logs[i].lateral_error_avg += lateral_err;
             env->logs[i].longitudinal_error_avg += fabsf(long_err);
             env->logs[i].l2_samples += 1.0f;
