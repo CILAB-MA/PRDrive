@@ -23,14 +23,11 @@ from pufferlib.ocean.drive.level_sampler import (
     score_replay_weights,
 )
 from pufferlib.ocean.benchmark.structure import (
-    FAIL_COLLISION_EMA,
-    FAIL_MULTI_HIT,
     FAIL_STRUCTURAL_TOP1,
     MIN_OUTCOME_EPISODES,
     STRUCTURE_CATEGORIES,
     classify_structure,
     fail_top1_share,
-    fail_worst_stat,
 )
 
 
@@ -822,6 +819,9 @@ class WOSACEvaluator:
             plt.savefig(f"trajectory_comparison_agent_{agent_idx}.png")
 
 
+MAX_AGENTS_PER_MAP = 32  # MAX_AGENTS in drive.h
+
+
 def load_controllable_counts(map_dir, num_maps):
     path = os.path.join(str(map_dir), "controllable_counts.npy")
     if not os.path.isfile(path):
@@ -888,7 +888,7 @@ def sampler_hparams(sampler):
 
 
 def unpack_plr_state(plr_state):
-    """Accept (scores, seen), an outcomes tuple, or a dict."""
+    """Accept (scores, seen) or a dict. Only a dict carries per-car outcomes."""
     if plr_state is None:
         return None
     if isinstance(plr_state, dict):
@@ -896,8 +896,6 @@ def unpack_plr_state(plr_state):
             "scores": plr_state.get("scores"),
             "seen": plr_state.get("seen"),
             "fail_ema": plr_state.get("fail_ema"),
-            "coll_ema": plr_state.get("coll_ema"),
-            "hit_ema": plr_state.get("hit_ema"),
             "outcome_n": plr_state.get("outcome_n"),
         }
         for key in PLR_HPARAM_KEYS:
@@ -908,18 +906,11 @@ def unpack_plr_state(plr_state):
                 packed[key] = plr_state[key]
         return packed
     scores, seen = plr_state[0], plr_state[1]
-    fail = coll = hits = n = None
-    if len(plr_state) >= 6:
-        fail, coll, hits, n = plr_state[2], plr_state[3], plr_state[4], plr_state[5]
-    elif len(plr_state) >= 5:
-        fail, coll, n = plr_state[2], plr_state[3], plr_state[4]
     return {
         "scores": scores,
         "seen": seen,
-        "fail_ema": fail,
-        "coll_ema": coll,
-        "hit_ema": hits,
-        "outcome_n": n,
+        "fail_ema": None,
+        "outcome_n": None,
     }
 
 
@@ -964,7 +955,11 @@ def analyze_scenario_results(logs, plr_state=None, prefix="analyze", map_score="
     window_seen = seen[ids]
     score_name = str(map_score or "max_mc").lower().replace("-", "_")
     weights = score_replay_weights(
-        scores, seen, invert_scores=score_name in ("return", "episode_return")
+        scores,
+        seen,
+        score_transform=packed.get("score_transform", "rank"),
+        temperature=float(packed.get("temperature", 2.0)),
+        invert_scores=score_name in ("return", "episode_return"),
     )
     denom_ids = ids[window_seen]
     denom = float(weights[denom_ids].sum()) if denom_ids.size else 0.0
@@ -975,23 +970,16 @@ def analyze_scenario_results(logs, plr_state=None, prefix="analyze", map_score="
             float(weights[ids[mask]].sum() / denom) if denom > 0 and mask.any() else 0.0
         )
     fail_ema = packed.get("fail_ema")
-    coll_ema = packed.get("coll_ema")
     outcome_n = packed.get("outcome_n")
-    if fail_ema is None or coll_ema is None or outcome_n is None:
+    if fail_ema is None or outcome_n is None:
         return stats
     fail_ema = np.asarray(fail_ema, dtype=np.float64)
-    coll_ema = np.asarray(coll_ema, dtype=np.float64)
     outcome_n = np.asarray(outcome_n, dtype=np.float64)
-    hit_ema = packed.get("hit_ema")
-    hit_ema = np.zeros_like(fail_ema) if hit_ema is None else np.asarray(hit_ema, dtype=np.float64)
-    if fail_ema.ndim != 2 or fail_ema.shape != coll_ema.shape or fail_ema.shape != outcome_n.shape:
+    if fail_ema.ndim != 2 or fail_ema.shape != outcome_n.shape:
         return stats
-    if hit_ema.shape != fail_ema.shape:
-        hit_ema = np.zeros_like(fail_ema)
     n_maps = fail_ema.shape[0]
-    structural = oneoff = crash = dnf = multi = 0
+    structural = oneoff = 0
     top1s = []
-    worst_hits = []
     for map_id, cat in zip(ids, cats):
         if cat != "localized_failure":
             continue
@@ -1006,34 +994,11 @@ def analyze_scenario_results(logs, plr_state=None, prefix="analyze", map_score="
             structural += 1
         else:
             oneoff += 1
-        worst_coll = fail_worst_stat(
-            fail_ema[idx], coll_ema[idx], outcome_n[idx], min_episodes=MIN_OUTCOME_EPISODES
-        )
-        if worst_coll is None:
-            continue
-        if worst_coll >= FAIL_COLLISION_EMA:
-            crash += 1
-        else:
-            dnf += 1
-        hits = fail_worst_stat(
-            fail_ema[idx], hit_ema[idx], outcome_n[idx], min_episodes=MIN_OUTCOME_EPISODES
-        )
-        if hits is None:
-            continue
-        worst_hits.append(hits)
-        if hits >= FAIL_MULTI_HIT:
-            multi += 1
     n_out = float(len(top1s))
-    n_mode = float(crash + dnf)
-    n_hit = float(len(worst_hits))
     stats[f"{struct}/lf_outcomes_n"] = n_out
     stats[f"{struct}/lf_structural_share"] = float(structural / n_out) if n_out else 0.0
     stats[f"{struct}/lf_oneoff_share"] = float(oneoff / n_out) if n_out else 0.0
     stats[f"{struct}/lf_mean_top1"] = float(np.mean(top1s)) if top1s else 0.0
-    stats[f"{struct}/lf_fail_is_collision"] = float(crash / n_mode) if n_mode else 0.0
-    stats[f"{struct}/lf_fail_is_dnf"] = float(dnf / n_mode) if n_mode else 0.0
-    stats[f"{struct}/lf_worst_hits"] = float(np.mean(worst_hits)) if worst_hits else 0.0
-    stats[f"{struct}/lf_multi_hit_share"] = float(multi / n_hit) if n_hit else 0.0
     return stats
 
 
@@ -1088,10 +1053,7 @@ def save_plr_state(path, plr_state, epoch=None, global_step=None):
     }
     if packed.get("fail_ema") is not None:
         payload["fail_ema"] = np.asarray(packed["fail_ema"], dtype=np.float64)
-        payload["coll_ema"] = np.asarray(packed["coll_ema"], dtype=np.float64)
         payload["outcome_n"] = np.asarray(packed["outcome_n"], dtype=np.float64)
-        if packed.get("hit_ema") is not None:
-            payload["hit_ema"] = np.asarray(packed["hit_ema"], dtype=np.float64)
     if packed.get("temperature") is not None:
         payload["temperature"] = np.float64(packed["temperature"])
         payload["staleness_coef"] = np.float64(packed["staleness_coef"])
@@ -1312,10 +1274,9 @@ class Evaluator:
     - human_replay_eval: creates sp_env + hr_env
     - render_eval: creates sp_env (if not already created)
 
-    Self-play eval rolls the current hard-k training maps by the live PLR
-    score (high MaxMC/learnability; k matches human-replay's 200
-    validation maps) and labels them from the training fail EMA, not the
-    single eval roll. Human-replay eval stays on ``eval.map_dir``.
+    Self-play eval rolls the first ``eval.score_tail_k`` training maps and
+    labels them from the training fail EMA, not the single eval roll.
+    Human-replay eval stays on ``eval.map_dir``.
     """
 
     RENDER_FIRST = "first"
@@ -1359,8 +1320,12 @@ class Evaluator:
         eval_config["env"]["obs_partner_noise_speed"] = 0.0
         eval_config["env"]["obs_partner_noise_pos"] = 0.0
         eval_config["env"]["map_sampling_strategy"] = "uniform"
+        eval_config["env"]["hard_fraction"] = 0.0
+        eval_config["env"]["replay_partner_rate"] = 0.0  # training only
 
         self.hr_eval_config = copy.deepcopy(eval_config)
+        self.hr_eval_config["env"]["exclusions_path"] = None  # made for the training maps
+        self.hr_eval_config["env"]["fail_cars_path"] = None
         self.hr_eval_config["env"]["control_mode"] = "control_sdc_only"
         self.hr_eval_config["env"]["goal_behavior"] = 0  # Remove and terminate at goal
         self.sp_eval_config = copy.deepcopy(eval_config)
@@ -1375,17 +1340,19 @@ class Evaluator:
             queue = score_tail_map_ids(None, k, self.train_map_dir, self.train_num_maps)
         queue = np.asarray(queue, dtype=np.int32)
         counts = load_controllable_counts(self.train_map_dir, self.train_num_maps)
+        # Upper bound: exclusions and early contacts can leave fewer cars than the file counts,
+        # so the env stops at the end of the queue instead of filling up with random maps.
         n_agents = 0
         for map_id in queue:
             if counts is None or not (0 <= int(map_id) < len(counts)):
-                n_agents += 1
+                n_agents += MAX_AGENTS_PER_MAP
             else:
                 n_agents += max(int(counts[int(map_id)]), 1)
         n_agents = max(n_agents, 1)
         self.sp_eval_config["env"]["map_id_queue"] = queue
+        self.sp_eval_config["env"]["map_id_queue_only"] = True
         self.sp_eval_config["env"]["num_agents"] = int(n_agents)
         self.train_sp_queue = queue
-        self.train_sp_queue_agents = n_agents
         self.render_select_mode = self.configs["eval"]["render_select_mode"]
         self.render_sp_rollout = self.configs["eval"]["render_self_play_eval"]
         self.render_hr_rollout = self.configs["eval"]["render_human_replay_eval"]
@@ -1432,7 +1399,7 @@ class Evaluator:
         needs_stats_first = render_eval and self.render_select_mode not in (self.RENDER_FIRST, self.RENDER_RANDOM)
 
         if needs_stats_first:
-            env_logs = self._run_rollout(policy, env, per_env_logs=True)
+            env_logs = self._run_rollout(policy, env, mode, per_env_logs=True)
             render_env_idx = self.select_render_env(env_logs)
 
         else:
@@ -1494,7 +1461,7 @@ class Evaluator:
 
         info_list = []
         for time_idx in range(self.sim_steps):
-            if mode == "human_replay" and not terminals[render_env_idx]:
+            if mode == "human_replay" and render_env_idx is not None and not terminals[render_env_idx]:
                 driver.render(view_mode=view_mode, env_idx=render_env_idx)
             elif mode == "self_play" and render_env_idx is not None:
                 driver.render(view_mode=view_mode, env_idx=render_env_idx)

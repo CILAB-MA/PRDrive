@@ -13,7 +13,7 @@ For JSON inputs, clean/ is created below the converted folder. For existing bina
 to a clean/ subdirectory. The clean folder contains links to the raw files, reindexed from zero.
 Do not move, edit or remove the source bins. A reader that ignores drive_manifest.json sees raw actors.
 Use the printed training command with this checkout. It disables unrelated benchmark datasets.
-Unset DRIVE_EXCLUSIONS when training from prepared maps.
+Leave env.exclusions_path unset when training from filtered maps.
 
 The supported training view uses init_steps=0, create_all_valid, control_agents and goal_behavior=0.
 --early-collision-end 5 checks frames 0 through 5 inclusive. Use -1 to disable it.
@@ -25,7 +25,7 @@ Use the stable scenario ID stored in the binary header (maximum 16 bytes) and th
 Generated map_NNN names and row numbers are not stable identities. Keep IDs unique.
 If the source has no stable IDs, omit both lists. Failed labels come from a prior evaluation,
 not from the collision filter. Exclusions take precedence. Failed labels never weight training.
-SIL uses the regular population. A missing failed/ series can mean no tracked episodes finished.
+A missing failed/ series can mean no tracked episodes finished.
 
 summary.json records exclusions, unmatched IDs and settings. maps.csv maps input names to training
 indices. excluded.csv lists rejected actors and contacts. tracked.csv lists surviving metrics-only

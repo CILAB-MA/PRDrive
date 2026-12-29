@@ -21,7 +21,6 @@ from pufferlib.ocean.benchmark.structure import (
     STRUCTURE_CATEGORIES,
     classify_structure,
     fail_top1_share,
-    fail_worst_stat,
 )
 
 METRIC_KEYS = (
@@ -398,18 +397,12 @@ class PerScenarioEvaluator:
         tracker = FailTracker(1, max_controlled_agents=max(n_cars, 1), alpha=1.0)
         tracker.update(0, rewards=rewards, dones=dones)
         fail = tracker.fail_ema[0, :n_cars]
-        coll = tracker.coll_ema[0, :n_cars]
-        hit = tracker.hit_ema[0, :n_cars]
         visits = tracker.outcome_n[0, :n_cars]
         log["fail_ema"] = fail.tolist()
-        log["coll_ema"] = coll.tolist()
-        log["hit_ema"] = hit.tolist()
         log["outcome_n"] = visits.tolist()
         log["n_eval_episodes"] = int(self.n_episodes)
         top1 = fail_top1_share(fail, visits)
-        worst_hits = fail_worst_stat(fail, hit, visits)
         log["fail_top1_share"] = None if top1 is None else float(top1)
-        log["fail_worst_hits"] = None if worst_hits is None else float(worst_hits)
         n_fail = 0
         worst = 0.0
         for p_fail, n in zip(fail, visits):
@@ -672,13 +665,10 @@ class PerScenarioEvaluator:
             first = rows[0]
             for key in (
                 "fail_ema",
-                "coll_ema",
-                "hit_ema",
                 "outcome_n",
                 "n_eval_episodes",
                 "fail_top1_share",
                 "fail_worst",
-                "fail_worst_hits",
                 "n_fail_cars",
             ):
                 if key in first:

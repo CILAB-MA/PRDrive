@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
                     if (t>=b.array_size || !b.traj_valid[t]) continue;
                     b.removed=0; b.x=b.traj_x[t]; b.y=b.traj_y[t];
                     b.heading_x=cosf(b.traj_heading[t]); b.heading_y=sinf(b.traj_heading[t]);
-                    if (spawn_touching(&p,&b)) { first=t; other=b.id; break; }
+                    if (boxes_touch(&p,&b)) { first=t; other=b.id; break; }
                 }
             }
             printf("%d,%d,%d,%d,%s\n",i,a->id,first,other,reason);

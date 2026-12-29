@@ -84,10 +84,6 @@ class Serial:
                 masks=self.masks[ptr:end],
                 actions=self.actions[ptr:end],
                 hard_agents=self.hard_agents[ptr:end],
-                drive_keys=self.drive_keys[ptr:end],
-                her_ego_xy=self.her_ego_xy[ptr:end],
-                her_ego_heading=self.her_ego_heading[ptr:end],
-                her_goal_xy=self.her_goal_xy[ptr:end],
             )
             if buf is not None and "train_progress" in buf:
                 buf_i["train_progress"] = buf["train_progress"]
@@ -221,18 +217,10 @@ def _worker_process(
         actions=atn_arr,
         values=np.ndarray(shape, dtype=np.float32, buffer=shm["values"])[worker_idx],
         hard_agents=np.ndarray(shape, dtype=np.float32, buffer=shm["hard_agents"])[worker_idx],
-        drive_keys=np.ndarray(shape, dtype=np.int64, buffer=shm["drive_keys"])[worker_idx],
-        her_ego_xy=np.ndarray((*shape, 2), dtype=np.float32, buffer=shm["her_ego_xy"])[worker_idx],
-        her_ego_heading=np.ndarray((*shape, 2), dtype=np.float32, buffer=shm["her_ego_heading"])[worker_idx],
-        her_goal_xy=np.ndarray((*shape, 2), dtype=np.float32, buffer=shm["her_goal_xy"])[worker_idx],
         train_progress=np.ndarray(2, dtype=np.int64, buffer=shm["train_progress"]),
     )
     buf["masks"][:] = True
     buf["hard_agents"][:] = 0
-    buf["drive_keys"][:] = 0
-    buf["her_ego_xy"][:] = 0
-    buf["her_ego_heading"][:] = 0
-    buf["her_goal_xy"][:] = 0
 
     if is_native and num_envs == 1:
         envs = env_creators[0](*env_args[0], **env_kwargs[0], buf=buf, seed=seed)
@@ -371,10 +359,6 @@ class Multiprocessing:
             masks=RawArray("b", num_agents),
             values=RawArray("f", num_agents),
             hard_agents=RawArray("f", num_agents),
-            drive_keys=RawArray("q", num_agents),
-            her_ego_xy=RawArray("f", num_agents * 2),
-            her_ego_heading=RawArray("f", num_agents * 2),
-            her_goal_xy=RawArray("f", num_agents * 2),
             semaphores=RawArray("c", num_workers),
             notify=RawArray("b", num_workers),
             # [epoch, total_epochs] written by the trainer before STEP.
@@ -392,25 +376,13 @@ class Multiprocessing:
             masks=np.ndarray(shape, dtype=bool, buffer=self.shm["masks"]),
             values=np.ndarray(shape, dtype=np.float32, buffer=self.shm["values"]),
             hard_agents=np.ndarray(shape, dtype=np.float32, buffer=self.shm["hard_agents"]),
-            drive_keys=np.ndarray(shape, dtype=np.int64, buffer=self.shm["drive_keys"]),
-            her_ego_xy=np.ndarray((*shape, 2), dtype=np.float32, buffer=self.shm["her_ego_xy"]),
-            her_ego_heading=np.ndarray((*shape, 2), dtype=np.float32, buffer=self.shm["her_ego_heading"]),
-            her_goal_xy=np.ndarray((*shape, 2), dtype=np.float32, buffer=self.shm["her_goal_xy"]),
             semaphores=np.ndarray(num_workers, dtype=np.uint8, buffer=self.shm["semaphores"]),
             notify=np.ndarray(num_workers, dtype=bool, buffer=self.shm["notify"]),
             train_progress=np.ndarray(2, dtype=np.int64, buffer=self.shm["train_progress"]),
         )
         self.hard_agents = self.buf["hard_agents"].ravel()
-        self.drive_keys = self.buf["drive_keys"].ravel()
-        self.her_ego_xy = self.buf["her_ego_xy"].reshape(-1, 2)
-        self.her_ego_heading = self.buf["her_ego_heading"].reshape(-1, 2)
-        self.her_goal_xy = self.buf["her_goal_xy"].reshape(-1, 2)
         self.buf["values"].fill(np.nan)
         self.buf["hard_agents"][:] = 0
-        self.buf["drive_keys"][:] = 0
-        self.buf["her_ego_xy"][:] = 0
-        self.buf["her_ego_heading"][:] = 0
-        self.buf["her_goal_xy"][:] = 0
         self.buf["semaphores"][:] = MAIN
         self.buf["train_progress"][0] = 0
         self.buf["train_progress"][1] = 1

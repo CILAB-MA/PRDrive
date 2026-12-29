@@ -2,12 +2,11 @@
 
 import json
 import sys
-import os
 from pathlib import Path
 import numpy as np
 
 
-def prepare(base, targets, out):
+def prepare(base, targets, out, hard_fraction=0.0):
     cfg = json.loads(Path(base).read_text())
     n = cfg["num_maps"]
     exclusions = cfg["goal_occupancy"]
@@ -39,12 +38,12 @@ def prepare(base, targets, out):
             local_copies=np.empty((0, 1), np.int32),
         )
     size = len(selected["original_map_id"])
-    if float(os.getenv("DRIVE_HARD_FRACTION", "0")) > 0 and not size:
-        raise ValueError("No eligible hard targets. Supply matching FAIL_CARS_PATH or set DRIVE_HARD_FRACTION=0")
+    if hard_fraction > 0 and not size:
+        raise ValueError("No eligible hard targets. Supply a matching hard-car list or use hard fraction 0")
     np.savez(out / "goal_targets.npz", **selected)
     (out / "goal_exclusions.json").write_text(json.dumps(cfg))
     print("maps", n, "goal exclusions", len(exclusions), "tracked targets retained", size)
 
 
 if __name__ == "__main__":
-    prepare(sys.argv[1], sys.argv[2], Path(sys.argv[3]))
+    prepare(sys.argv[1], sys.argv[2], Path(sys.argv[3]), float(sys.argv[4]) if len(sys.argv) > 4 else 0.0)

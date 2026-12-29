@@ -11,12 +11,10 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from pufferlib.ocean.benchmark.structure import (
-    FAIL_COLLISION_EMA,
     FAIL_STRUCTURAL_TOP1,
     MIN_OUTCOME_EPISODES,
     classify_structure,
     fail_top1_share,
-    fail_worst_stat,
 )
 
 CATEGORIES = (
@@ -28,7 +26,6 @@ CATEGORIES = (
 LF_KEYS = (
     ("analyze/structure/lf_structural_share", "LF structural", "#ff7f0e"),
     ("analyze/structure/lf_oneoff_share", "LF one-off", "#c7a36a"),
-    ("analyze/structure/lf_crash_share", "LF collision", "#d62728"),
 )
 
 N_KEYS = {cat: f"analyze/structure/{cat}_n" for cat, _, _ in CATEGORIES}
@@ -129,12 +126,11 @@ def _checkpoint_row(path, k=200):
         scores = np.asarray(data["scores"], dtype=np.float64)
         seen = np.asarray(data["seen"], dtype=bool)
         fail = np.asarray(data["fail_ema"], dtype=np.float64)
-        coll = np.asarray(data["coll_ema"], dtype=np.float64)
         n = np.asarray(data["outcome_n"], dtype=np.float64)
     ids = _hardk_ids(scores, seen, k=k)
     counts = {cat: 0 for cat, _, _ in CATEGORIES}
-    structural = oneoff = crash = 0
-    goal, nocoll, cars = [], [], 0
+    structural = oneoff = 0
+    goal, cars = [], 0
     for idx in ids:
         visits = n[idx]
         valid = visits >= float(MIN_OUTCOME_EPISODES)
@@ -149,13 +145,8 @@ def _checkpoint_row(path, k=200):
                     structural += 1
                 else:
                     oneoff += 1
-            worst = fail_worst_stat(fail[idx], coll[idx], n[idx])
-            if worst is not None and worst >= FAIL_COLLISION_EMA:
-                crash += 1
         fail_v = fail[idx][valid]
-        coll_v = coll[idx][valid]
         goal.extend((1.0 - fail_v).tolist())
-        nocoll.extend((1.0 - coll_v).tolist())
         cars += int(valid.sum())
     labeled = float(sum(counts.values())) or 1.0
     row = {EPOCH: epoch, "analyze/structure/maps": labeled}
@@ -164,9 +155,7 @@ def _checkpoint_row(path, k=200):
         row[SHARE_KEYS[cat]] = float(counts[cat]) / labeled
     row["analyze/structure/lf_structural_share"] = structural / labeled
     row["analyze/structure/lf_oneoff_share"] = oneoff / labeled
-    row["analyze/structure/lf_crash_share"] = crash / labeled
     row[GOAL_RATE] = float(np.mean(goal)) if goal else np.nan
-    row[NO_COLLISION] = float(np.mean(nocoll)) if nocoll else np.nan
     row["analyze/structure/cars"] = float(cars)
     return row
 
@@ -326,7 +315,7 @@ def write_plots(frames, out_dir, title):
     fig.suptitle(
         title
         + "\nTop: hard-k map share (fail EMA). Solved / LF / GS."
-        " Bottom: LF split by severity (structural vs one-off vs leftover collision), "
+        " Bottom: LF split by severity (structural vs one-off), "
         "or goal vs no-collision if those keys are missing.",
         fontsize=10,
     )

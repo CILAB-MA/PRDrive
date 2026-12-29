@@ -409,16 +409,10 @@ def _split_sampler_state(state):
             state["scores"],
             state["seen"],
             state.get("fail_ema"),
-            state.get("coll_ema"),
-            state.get("hit_ema"),
             state.get("outcome_n"),
         )
     scores, seen = state[0], state[1]
-    if len(state) >= 6:
-        return scores, seen, state[2], state[3], state[4], state[5]
-    if len(state) >= 5:
-        return scores, seen, state[2], state[3], None, state[4]
-    return scores, seen, None, None, None, None
+    return scores, seen, None, None
 
 
 def merge_sampler_states(states):
@@ -431,10 +425,10 @@ def merge_sampler_states(states):
     seen_count = np.zeros(num_maps, dtype=np.float64)
     visit_sum = np.zeros(num_maps, dtype=np.int64)
     have_visits = False
-    fail_sum = coll_sum = hit_sum = n_sum = None
+    fail_sum = n_sum = None
     n_agents = None
     for state in states:
-        scores, seen, fail_ema, coll_ema, hit_ema, outcome_n = _split_sampler_state(state)
+        scores, seen, fail_ema, outcome_n = _split_sampler_state(state)
         scores = np.asarray(scores, dtype=np.float64).reshape(-1)
         seen = np.asarray(seen, dtype=bool).reshape(-1)
         if scores.shape[0] != num_maps or seen.shape[0] != num_maps:
@@ -447,26 +441,17 @@ def merge_sampler_states(states):
                 raise ValueError("all sampler states must have the same num_maps")
             visit_sum += visits
             have_visits = True
-        if fail_ema is None or coll_ema is None or outcome_n is None:
+        if fail_ema is None or outcome_n is None:
             continue
         fail_ema = np.asarray(fail_ema, dtype=np.float64)
-        coll_ema = np.asarray(coll_ema, dtype=np.float64)
         outcome_n = np.asarray(outcome_n, dtype=np.float64)
-        if hit_ema is None:
-            hit_ema = np.zeros_like(fail_ema)
-        else:
-            hit_ema = np.asarray(hit_ema, dtype=np.float64)
-        if fail_ema.shape != coll_ema.shape or fail_ema.shape != outcome_n.shape or fail_ema.shape != hit_ema.shape:
-            raise ValueError("fail_ema, coll_ema, hit_ema, and outcome_n must match")
+        if fail_ema.shape != outcome_n.shape:
+            raise ValueError("fail_ema and outcome_n must match")
         if fail_sum is None:
             n_agents = fail_ema.shape[1] if fail_ema.ndim == 2 else 1
             fail_sum = np.zeros((num_maps, n_agents), dtype=np.float64)
-            coll_sum = np.zeros_like(fail_sum)
-            hit_sum = np.zeros_like(fail_sum)
             n_sum = np.zeros_like(fail_sum)
         fail_sum += fail_ema * outcome_n
-        coll_sum += coll_ema * outcome_n
-        hit_sum += hit_ema * outcome_n
         n_sum += outcome_n
     merged_seen = seen_count > 0
     merged_scores = np.zeros(num_maps, dtype=np.float64)
@@ -476,17 +461,11 @@ def merge_sampler_states(states):
             return merged_scores, merged_seen
         return {"scores": merged_scores, "seen": merged_seen, "visits": visit_sum}
     merged_fail = np.zeros_like(fail_sum)
-    merged_coll = np.zeros_like(coll_sum)
-    merged_hit = np.zeros_like(hit_sum)
     np.divide(fail_sum, n_sum, out=merged_fail, where=n_sum > 0)
-    np.divide(coll_sum, n_sum, out=merged_coll, where=n_sum > 0)
-    np.divide(hit_sum, n_sum, out=merged_hit, where=n_sum > 0)
     merged = {
         "scores": merged_scores,
         "seen": merged_seen,
         "fail_ema": merged_fail,
-        "coll_ema": merged_coll,
-        "hit_ema": merged_hit,
         "outcome_n": n_sum,
     }
     if have_visits:
@@ -695,15 +674,14 @@ def sampling_track_stats(
     }
 
 
-# CL4AD 10K: β is rank temperature, ρ is staleness coefficient.
-# Appendix E.3: MaxMC 10K uses β=4; 1K/80K use β=2.
+# (β rank temperature, ρ staleness coefficient) for 10K maps, from CL4AD (arXiv 2608.22549) Table 4.
+# MaxMC uses β=2 for 1K and 80K. learnability_hard is only reported for 1K.
+# "return" and "racgen" are not in the paper.
 PLR_SCORE_HYPERS = {
-    "max_mc": (2.0, 0.3),
-    "learnability": (2.0, 0.1),
+    "max_mc": (4.0, 0.3),
+    "learnability": (4.0, 0.1),
     "learnability_hard": (2.0, 0.1),
     "return": (2.0, 0.3),
-    # One failing car's collision EMA. β=1 so that tail is actually replayed.
-    "localized_coll": (1.0, 0.1),
     # RACGEN: replay the lower tail of discounted returns. β=1 so that tail is sampled.
     "racgen": (1.0, 0.1),
 }
@@ -719,8 +697,6 @@ def _score_key(score_function):
         return "learnability"
     if name in ("return", "episode_return"):
         return "return"
-    if name in ("localized_coll", "coll_ema", "one_car_coll"):
-        return "localized_coll"
     if name in ("racgen", "risk", "risk_return"):
         return "racgen"
     return name

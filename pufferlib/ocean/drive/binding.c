@@ -79,6 +79,19 @@ static unsigned int excluded_mask(PyObject *kwargs, int map_id) {
     return value ? (unsigned int)PyLong_AsUnsignedLongMask(value) : 0;
 }
 
+// Which cars the policy drives. my_shared counts them and my_init creates them, so both must
+// use the same settings or the agent offsets no longer match.
+static void set_agent_filter(Drive *env, PyObject *kwargs, int map_id) {
+    if (PyDict_GetItemString(kwargs, "early_steps"))
+        env->early_steps = unpack(kwargs, "early_steps");
+    env->check_reachability = PyDict_GetItemString(kwargs, "check_reachability") == Py_True;
+    env->excluded_slots = excluded_mask(kwargs, map_id);
+    if (!PyDict_GetItemString(kwargs, "replay_rate")) return;
+    env->replay_rate = (float)unpack(kwargs, "replay_rate");
+    unsigned int seed = (unsigned int)unpack(kwargs, "replay_seed");
+    env->replay_key = (seed * 2654435761u) ^ ((unsigned int)map_id * 2246822519u);
+}
+
 static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
     // This function samples maps until we have enough agents to fill the batch.
     // It returns a tuple of (agent_offsets, map_ids, env_count).
@@ -122,6 +135,8 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         map_id_queue_len = PyArray_SIZE(queue_arr);
     }
     int map_id_queue_pos = 0;
+    // Stop when the queue ends instead of filling the agent budget with random maps.
+    bool queue_only = PyDict_GetItemString(kwargs, "map_id_queue_only") == Py_True;
     int map_id_queue_exhausted_warned = 0;
 
     int total_agent_count = 0;
@@ -145,6 +160,8 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         if (map_id_queue != NULL) {
             if (map_id_queue_pos < map_id_queue_len) {
                 map_id = (int)map_id_queue[map_id_queue_pos++];
+            } else if (queue_only) {
+                break;
             } else {
                 // Queue ran out before the agent budget was met -- fall back
                 // to random rather than hang. Should be rare if the caller
@@ -170,17 +187,21 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         env->non_sdc_controller = non_sdc_controller;
         env->non_vehicle_controller = non_vehicle_controller;
         env->init_steps = init_steps;
-        if (PyDict_GetItemString(kwargs, "early_steps"))
-            env->early_steps = unpack(kwargs, "early_steps");
         env->goal_behavior = goal_behavior;
         env->goal_target_distance = goal_target_distance;
         env->max_controlled_agents = max_controlled_agents;
         snprintf(map_file, sizeof(map_file), "%s/map_%03d.bin", map_dir, map_id);
         env->entities = load_map_binary(map_file, env);
+        if (!env->entities) {
+            PyErr_SetFromErrnoWithFilename(PyExc_OSError, map_file);
+            free(env);
+            Py_DECREF(agent_offsets);
+            Py_DECREF(map_ids);
+            return NULL;
+        }
 
         // Count the number of controllable agents in map
-        env->check_reachability = PyDict_GetItemString(kwargs, "check_reachability") == Py_True;
-        env->excluded_slots = excluded_mask(kwargs, map_id);
+        set_agent_filter(env, kwargs, map_id);
         set_active_agents(env);
 
         // Skip map if it doesn't contain any controllable agents
@@ -235,6 +256,13 @@ static PyObject *my_shared(PyObject *self, PyObject *args, PyObject *kwargs) {
         free(env->tracks_to_predict_indices);
         free(env->expert_static_agent_indices);
         free(env);
+    }
+
+    if (env_count == 0) {
+        Py_DECREF(agent_offsets);
+        Py_DECREF(map_ids);
+        PyErr_SetString(PyExc_ValueError, "No controllable agents in any map of map_id_queue");
+        return NULL;
     }
 
     if (total_agent_count >= num_agents) {
@@ -293,7 +321,6 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     OVERRIDE_FLOAT(obs_partner_noise_speed);
     OVERRIDE_FLOAT(obs_partner_noise_pos);
     OVERRIDE_FLOAT(reward_goal);
-    OVERRIDE_FLOAT(reward_goal_progress);
     OVERRIDE_INT(collision_behavior);
     OVERRIDE_INT(offroad_behavior);
     OVERRIDE_FLOAT(dt);
@@ -320,7 +347,6 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->obs_partner_noise_speed = conf.obs_partner_noise_speed;
     env->obs_partner_noise_pos = conf.obs_partner_noise_pos;
     env->reward_goal = conf.reward_goal;
-    env->reward_goal_progress = conf.reward_goal_progress;
     env->fix_rewards = conf.fix_rewards;
     env->fix_lambdas = conf.fix_lambdas;
     env->lambda_value = conf.lambda_value;
@@ -349,47 +375,13 @@ static int my_init(Env *env, PyObject *args, PyObject *kwargs) {
     env->num_agents = max_agents;
     env->map_name = strdup(map_file);
     env->init_steps = init_steps;
-    if (PyDict_GetItemString(kwargs, "early_steps"))
-        env->early_steps = unpack(kwargs, "early_steps");
     env->timestep = init_steps;
     env->async_resets = conf.async_resets;
-    env->her_ego_xy = NULL;
-    env->her_ego_heading = NULL;
-    env->her_goal_xy = NULL;
-    // Optional HER side-channels: contiguous float32 arrays of shape (max_agents, 2)
-    // passed as kwargs. Missing/None keeps pointers NULL (HER disabled for this env).
-    {
-        const char *her_keys[] = {"her_ego_xy", "her_ego_heading", "her_goal_xy"};
-        float **her_ptrs[] = {&env->her_ego_xy, &env->her_ego_heading, &env->her_goal_xy};
-        for (int hi = 0; hi < 3; hi++) {
-            PyObject *arr_obj = kwargs ? PyDict_GetItemString(kwargs, her_keys[hi]) : NULL;
-            if (!arr_obj || arr_obj == Py_None) {
-                continue;
-            }
-            if (!PyObject_TypeCheck(arr_obj, &PyArray_Type)) {
-                PyErr_Format(PyExc_TypeError, "%s must be a NumPy array", her_keys[hi]);
-                return -1;
-            }
-            PyArrayObject *arr = (PyArrayObject *)arr_obj;
-            if (!PyArray_ISCONTIGUOUS(arr) || PyArray_TYPE(arr) != NPY_FLOAT32) {
-                PyErr_Format(PyExc_ValueError, "%s must be contiguous float32", her_keys[hi]);
-                return -1;
-            }
-            if (PyArray_NDIM(arr) != 2 || PyArray_DIM(arr, 1) != 2) {
-                PyErr_Format(PyExc_ValueError, "%s must have shape (N, 2)", her_keys[hi]);
-                return -1;
-            }
-            if (PyArray_DIM(arr, 0) < max_agents) {
-                PyErr_Format(PyExc_ValueError, "%s first dim must be >= max_agents", her_keys[hi]);
-                return -1;
-            }
-            *her_ptrs[hi] = (float *)PyArray_DATA(arr);
-        }
+    set_agent_filter(env, kwargs, map_id);
+    if (access(map_file, R_OK) != 0) {
+        PyErr_SetFromErrnoWithFilename(PyExc_OSError, map_file);
+        return -1;
     }
-    if (PyDict_GetItemString(kwargs, "reward_route_progress"))
-        env->reward_route_progress = unpack(kwargs, "reward_route_progress");
-    env->excluded_slots = excluded_mask(kwargs, map_id);
-    env->check_reachability = PyDict_GetItemString(kwargs, "check_reachability") == Py_True;
     init(env);
     PyObject *slots = PyDict_GetItemString(kwargs, "original_slots");
     PyObject *failed = PyDict_GetItemString(kwargs, "failed_slots");
@@ -409,11 +401,6 @@ static int my_log(PyObject *dict, Log *log) {
     assign_to_dict(dict, "score", log->score);
     assign_to_dict(dict, "offroad_rate", log->offroad_rate);
     assign_to_dict(dict, "collision_rate", log->collision_rate);
-    assign_to_dict(dict, "initial_overlap_at_goal_rate", log->initial_overlap_at_goal_rate);
-    assign_to_dict(dict, "initial_overlap_rate", log->initial_overlap_rate);
-    assign_to_dict(dict, "initial_overlap_worsened_rate", log->initial_overlap_worsened_rate);
-    assign_to_dict(dict, "initial_overlap_unresolved_rate", log->initial_overlap_unresolved_rate);
-    assign_to_dict(dict, "initial_overlap_peak_increase_m", log->initial_overlap_peak_increase_m);
     assign_to_dict(dict, "at_fault_collision_rate", log->at_fault_collision_rate);
     assign_to_dict(dict, "episode_length", log->episode_length);
     assign_to_dict(dict, "episode_return", log->episode_return);

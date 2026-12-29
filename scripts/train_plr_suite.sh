@@ -10,7 +10,7 @@
 #   PREPARE_ONLY=1 ./scripts/train_plr_suite.sh        # pool + plan only
 #   DRY_RUN=1 ./scripts/train_plr_suite.sh             # print commands
 #
-# Layout (one data dir per method, shared by its seeds, as in train_plr.sh):
+# Layout (one data dir per method, shared by its seeds):
 #   /data/prdrive/experiments/${SUITE}/              pool, exclusions, targets
 #   /data/prdrive/experiments/${SUITE}_<method>/     puffer_drive_<id>{.pt,/}
 #   /data/prdrive/experiments/${SUITE}_<method>/seeds.tsv   seed -> run id
@@ -23,36 +23,29 @@ SEEDS="${SEEDS:-11 3 42}"
 GPUS="${GPUS:-0 1}"
 JOBS_PER_GPU="${JOBS_PER_GPU:-2}"
 STEPS="${STEPS:-2000000000}"
-NUM_AGENTS="${NUM_AGENTS:-1024}"
+MAX_MINIBATCH="${MAX_MINIBATCH:-32768}"
+# One β/ρ for every PLR method so only the score and aggregate differ
+# (matches the earlier *_b1_r0.1 runs).
+PLR_TEMPERATURE=1
+PLR_STALENESS=0.1
 EXP_ROOT=/data/prdrive/experiments
 
-export MAP_DIR="${MAP_DIR:-/data/prdrive/binaries/training_80000}"
+export MAP_DIR=/data/prdrive/binaries/training_80000
 export NUM_MAPS="${NUM_MAPS:-10000}"
-export DRIVE_SIL_METRICS="${DRIVE_SIL_METRICS:-1}"
-export PUFFER_UPLOAD_MODELS="${PUFFER_UPLOAD_MODELS:-0}"
-export DRIVE_METRICS_ONLY=1 PUFFER_SIL=0 PUFFER_SIL_HARD_ONLY=0 PUFFER_SIL_GOAL_ONLY=1
-export DRIVE_HARD_FRACTION=0
 export WANDB_MODE="${WANDB_MODE:-offline}"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-
-MAP_DIR=$(realpath -e "$MAP_DIR")
-if [[ "$MAP_DIR" == /data/prdrive/binaries/training_80000 ]]; then
-    : "${FAIL_CARS_PATH:=$EXP_ROOT/learn_fail66_sil_balanced/fail_cars.npz}"
-fi
 
 pool="$EXP_ROOT/$SUITE"
 mkdir -p "$pool"
 if [[ ! -f "$pool/goal_exclusions.json" ]]; then
     .venv/bin/python scripts/audit_drive.py "$pool"
-    .venv/bin/python scripts/drive_goal_filter.py "$pool/exclusions.json" "${FAIL_CARS_PATH:-}" "$pool"
+    hard_cars=/data/prdrive/hard_case/fail_cars_$NUM_MAPS.npz
+    [[ -f $hard_cars ]] || { echo "no $hard_cars, hard cars not tracked"; hard_cars=; }
+    .venv/bin/python scripts/drive_goal_filter.py "$pool/exclusions.json" "$hard_cars" "$pool"
 fi
-export DRIVE_EXCLUSIONS="$pool/goal_exclusions.json" FAIL_CARS_PATH="$pool/goal_targets.npz"
-maps=$(.venv/bin/python -c 'import json,sys;print(json.load(open(sys.argv[1]))["num_maps"])' "$DRIVE_EXCLUSIONS")
+exclusions="$pool/goal_exclusions.json" targets="$pool/goal_targets.npz"
+maps=$(.venv/bin/python -c 'import json,sys;print(json.load(open(sys.argv[1]))["num_maps"])' "$exclusions")
 
-# One β/ρ for every PLR method so only the score and aggregate differ
-# (matches the earlier *_b1_r0.1 runs).
-PLR_TEMPERATURE="${PLR_TEMPERATURE:-1}"
-PLR_STALENESS="${PLR_STALENESS:-0.1}"
 sampler_args() {
     local plr="--env.map-sampling-strategy prioritized --env.plr-temperature $PLR_TEMPERATURE --env.plr-staleness-coef $PLR_STALENESS"
     case "$1" in
@@ -74,9 +67,9 @@ done
 
 cat > "$pool/suite.json" <<EOF
 {"suite": "$SUITE", "map_dir": "$MAP_DIR", "num_maps": $maps, "methods": "$(echo $METHODS)",
- "seeds": "$(echo $SEEDS)", "steps": $STEPS, "num_agents": $NUM_AGENTS,
+ "seeds": "$(echo $SEEDS)", "steps": $STEPS,
  "plr_temperature": $PLR_TEMPERATURE, "plr_staleness": $PLR_STALENESS,
- "fail_cars_path": "$FAIL_CARS_PATH", "exclusions": "$DRIVE_EXCLUSIONS"}
+ "fail_cars_path": "$targets", "exclusions": "$exclusions"}
 EOF
 echo "suite=$SUITE maps=$maps jobs=${#jobs[@]} gpus=($GPUS) x $JOBS_PER_GPU"
 [[ ${PREPARE_ONLY:-0} == 1 ]] && exit 0
@@ -91,23 +84,30 @@ run_job() {
     fi
     # shellcheck disable=SC2046
     local cmd=(.venv/bin/puffer train puffer_drive $(sampler_args "$m")
-        --env.map-dir "$MAP_DIR" --env.num-maps "$maps" --env.init-steps 0
-        --env.early-collision-end 5 --env.reward-goal-progress 0.0 --env.reward-route-progress 0.0
-        --env.num-agents "$NUM_AGENTS" --train.max-minibatch-size "${MAX_MINIBATCH:-32768}"
+        --env.map-dir "$MAP_DIR" --env.num-maps "$maps"
+        --env.exclusions-path "$exclusions" --env.fail-cars-path "$targets" --env.hard-metrics-only True
+        --train.max-minibatch-size "$MAX_MINIBATCH"
         --train.seed "$s" --vec.seed "$s" --train.total-timesteps "$STEPS" --train.data-dir "$dir"
-        --eval.self-play-eval False --eval.human-replay-eval False --eval.wosac-realism-eval False
-        --wandb --wandb-project "${WANDB_PROJECT:-plr-suite}" --wandb-group "${SUITE}_$m"
+        --eval.self-play-eval False --eval.human-replay-eval False
+        --wandb --wandb-project plr-suite --wandb-group "${SUITE}_$m"
         --tag "${SUITE}_${m}_s$s")
     if [[ ${DRY_RUN:-0} == 1 ]]; then echo "GPU$gpu ${cmd[*]}"; return 0; fi
     echo "$(date +%T) start $m s$s gpu$gpu -> $log"
+    local rid
     if CUDA_VISIBLE_DEVICES="$gpu" WANDB_DIR="$dir" "${cmd[@]}" >"$log" 2>&1; then
-        local rid
-        rid=$(grep -oE 'puffer_drive_[a-z0-9]{8}' "$log" | tail -1)
+        # Take the id from this job's own log (wandb run dir, run-<date>_<time>-<id>): other
+        # seeds of the same method write to $dir at the same time.
+        rid=$(tr -d '\r\n' <"$log" | grep -aoE 'run-[0-9]{8}_[0-9]{6}-[a-z0-9]{8}' | tail -1 | sed 's/.*-/puffer_drive_/' || true)
+        if [[ -z "$rid" || ! -f "$dir/${rid}.pt" ]]; then
+            echo "$(date +%T) FAIL  $m s$s (finished but no new checkpoint; see $log)"
+            return 0
+        fi
         printf '%s\t%s\n' "$s" "$rid" >> "$dir/seeds.tsv"
         echo "$(date +%T) done  $m s$s run=$rid"
     else
         echo "$(date +%T) FAIL  $m s$s (see $log)"
     fi
+    return 0
 }
 
 # One worker per GPU slot pulls jobs round-robin from the shared list.

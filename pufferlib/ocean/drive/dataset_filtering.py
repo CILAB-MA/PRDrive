@@ -49,7 +49,7 @@ def scan(paths, tmp, settings):
             yield scenario, [next(rows) for _ in range(int(count))]
 
 
-def prepare(source, output, cli, limit=None):
+def filtering(source, output, cli, limit=None):
     source, output = Path(source).resolve(), Path(output).absolute()
     if output.exists():
         raise FileExistsError(f"Choose a new --clean-dir to preserve {output}")
@@ -69,7 +69,7 @@ def prepare(source, output, cli, limit=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as td:
         tmp = Path(td)
-        dst = tmp / "prepared"
+        dst = tmp / "filtered"
         dst.mkdir()
         with (dst/"excluded.csv").open("w", newline="") as ex, (dst/"tracked.csv").open("w", newline="") as tr, (dst/"maps.csv").open("w", newline="") as mf:
             excluded, tracking, maps = map(csv.writer, (ex, tr, mf))
@@ -116,7 +116,7 @@ def prepare(source, output, cli, limit=None):
         (dst/"drive_manifest.json").write_text(json.dumps(dict(summary, masks=masks, tracked=tracked)))
         dst.rename(output)
     print(json.dumps(summary, ensure_ascii=False))
-    print(f"Prepared: {output}")
+    print(f"Filtered: {output}")
     if not counts:
         raise ValueError("No trainable agents. See excluded.csv")
     flags = ["--env.map-dir", str(output), "--env.num-maps", str(len(counts)),

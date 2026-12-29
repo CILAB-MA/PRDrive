@@ -8,9 +8,10 @@ import torch
 import pufferlib
 import math
 from enum import IntEnum
+from pufferlib.fail_cars import find_fail_cars
 from pufferlib.ocean.drive import binding
 from pufferlib.ocean.drive.level_sampler import LevelSampler, plr_hypers_for_score
-from pufferlib.ocean.benchmark.structure import FailTracker, localized_collision_score
+from pufferlib.ocean.benchmark.structure import FailTracker
 from multiprocessing import Pool, cpu_count
 from tqdm import tqdm
 import matplotlib.pyplot as plt
@@ -31,8 +32,6 @@ def _load_resume_plr(env, path, n_workers):
         seen = np.asarray(data["seen"], dtype=bool)
         visits = np.asarray(data["visits"], dtype=np.int64) if "visits" in data.files else None
         fail = np.asarray(data["fail_ema"], dtype=np.float64) if "fail_ema" in data.files else None
-        coll = np.asarray(data["coll_ema"], dtype=np.float64) if "coll_ema" in data.files else None
-        hit = np.asarray(data["hit_ema"], dtype=np.float64) if "hit_ema" in data.files else None
         outcome = np.asarray(data["outcome_n"], dtype=np.float64) if "outcome_n" in data.files else None
     sampler = env.level_sampler
     if scores.shape[0] != sampler.num_maps or seen.shape[0] != sampler.num_maps:
@@ -42,12 +41,10 @@ def _load_resume_plr(env, path, n_workers):
     if visits is not None and visits.shape[0] == sampler.num_maps:
         sampler.visits[:] = visits // n_workers
     tracker = getattr(env, "fail_tracker", None)
-    if tracker is None or fail is None or coll is None or hit is None or outcome is None:
+    if tracker is None or fail is None or outcome is None:
         return
     width = min(int(fail.shape[1]), tracker.fail_ema.shape[1])
     tracker.fail_ema[:, :width] = fail[:, :width]
-    tracker.coll_ema[:, :width] = coll[:, :width]
-    tracker.hit_ema[:, :width] = hit[:, :width]
     tracker.outcome_n[:, :width] = outcome[:, :width] / n_workers
 
 
@@ -87,11 +84,7 @@ class Drive(pufferlib.PufferEnv):
         reward_vehicle_collision=-0.5,
         reward_offroad_collision=-0.5,
         reward_goal=1.0,
-        reward_goal_progress=0.0,
-        reward_route_progress=0.0,
         early_collision_end=-1,
-        reward_goal_progress_hard_only=False,  # if True, dense progress only on fail_cars slots
-        reward_goal_progress_gate_collision=False,  # if True, skip progress on vehicle-collision steps
         goal_behavior=0,
         goal_target_distance=10.0,
         goal_radius=2.0,
@@ -129,7 +122,7 @@ class Drive(pufferlib.PufferEnv):
         async_resets=True,
         # PLR args
         map_sampling_strategy="uniform",  # "uniform", "prioritized", or "sequential"
-        map_score="return",  # "return", "max_mc", "learnability", "learnability_hard", "localized_coll", "racgen"
+        map_score="return",  # "return", "max_mc", "learnability", "learnability_hard", "racgen"
         plr_temperature=None,  # rank β; None uses the CL4AD preset for map_score
         plr_staleness_coef=None,  # staleness ρ; None uses the CL4AD preset for map_score
         score_aggregate="mean",  # per-vehicle collapse: mean, top, cvar, or lse_beta
@@ -137,9 +130,25 @@ class Drive(pufferlib.PufferEnv):
         lse_final_beta=50.0,
         eval_map_log_path=None,  # eval only: save per-map logs (see _dump_map_logs)
         map_id_queue=None,  # optional explicit map ids for eval; C still stops at the agent budget
-        track_car_outcomes=False,  # uniform only: record per-car fail/collision without PLR
-        fail_cars_path=None,  # optional fail_cars.npz for hard-slot agent mask
+        map_id_queue_only=False,  # True: load only those maps, even if the agent budget is not reached
+        fail_cars_path=None,  # hard-car list: file, or directory of fail_cars_{num_maps}.npz
+        exclusions_path=None,  # goal_exclusions.json: cars left out of training
+        hard_fraction=0.0,  # share of map-queue entries drawn from maps with listed hard cars
+        hard_metrics_only=False,  # hard cars only feed the failed/* metrics
+        resume_plr=None,  # plr_state_*.npz to continue from (set by train.resume_plr)
+        resume_workers=1,  # env copies the saved visit counts are split over
+        replay_partner_rate=0.0,  # share of controllable cars that replay their log (training only)
     ):
+        self.replay_rate = float(replay_partner_rate)
+        if not 0 <= self.replay_rate <= 1:
+            raise ValueError("replay_partner_rate must be in [0, 1]")
+        if self.replay_rate and not (
+            init_steps == 0 and early_collision_end >= 0 and control_mode in ("control_agents", "control_vehicles")
+        ):
+            raise ValueError("replay_partner_rate needs init_steps=0, early_collision_end>=0 and control_agents")
+        if self.replay_rate and map_sampling_strategy == "prioritized" and map_score not in ("learnability", "return"):
+            # The policy cars of a map change on every load, so scores that keep per-car history would mix cars.
+            raise ValueError(f"replay_partner_rate cannot be combined with map_score={map_score!r}")
         # env
         self.dt = dt
         self.render_mode = render_mode
@@ -149,53 +158,53 @@ class Drive(pufferlib.PufferEnv):
         self._explicit_map_id_queue = (
             None if map_id_queue is None else np.ascontiguousarray(map_id_queue, dtype=np.int32)
         )
+        self.map_id_queue_only = bool(map_id_queue_only)
         self._excluded_masks = {}
-        exclusion_file = os.getenv("DRIVE_EXCLUSIONS")
+        self.check_reachability = bool(exclusions_path)
+        self.hard_metrics_only = bool(hard_metrics_only)
         manifest = os.path.join(map_dir, "drive_manifest.json")
-        self._prepared = os.path.isfile(manifest)
-        if self._prepared:
-            if exclusion_file:
-                raise ValueError("Unset DRIVE_EXCLUSIONS for a prepared dataset")
+        self._filtered = os.path.isfile(manifest)  # maps made by dataset_filtering.py
+        if self._filtered:
+            if exclusions_path:
+                raise ValueError("Unset env.exclusions_path for a filtered dataset")
             with open(manifest) as src:
-                prepared = json.load(src)
-            cfg = prepared["settings"]
-            if (num_maps != prepared["num_maps"] or init_steps != 0 or
+                filtered = json.load(src)
+            cfg = filtered["settings"]
+            if (num_maps != filtered["num_maps"] or init_steps != 0 or
                     control_mode != "control_agents" or init_mode != "create_all_valid" or
                     goal_behavior != 0 or dynamics_model != cfg["dynamics_model"] or
                     episode_length != cfg["episode_length"] or dt != cfg["dt"] or
                     goal_radius != cfg["goal_radius"] or early_collision_end != cfg["early_collision_end"]):
                 raise ValueError(f"Training settings must match {manifest}: {cfg}, "
-                                 f"num_maps={prepared['num_maps']}, control_agents, create_all_valid, init_steps=0")
-            self._excluded_masks = {int(k): v for k,v in prepared["masks"].items()}
-        elif exclusion_file:
+                                 f"num_maps={filtered['num_maps']}, control_agents, create_all_valid, init_steps=0")
+            self._excluded_masks = {int(k): v for k,v in filtered["masks"].items()}
+        elif exclusions_path:
             if not (dynamics_model == "delta_local" and episode_length == 110 and
                     dt == 0.1 and goal_radius == 2.5 and init_steps == 0 and early_collision_end == 5):
                 raise ValueError("Drive exclusion settings do not match delta_local training")
-            with open(exclusion_file) as src:
+            with open(exclusions_path) as src:
                 exclusion = json.load(src)
             if os.path.realpath(map_dir) != exclusion["map_dir"] or num_maps != exclusion["num_maps"]:
                 raise ValueError("Exclusion file does not match the training pool")
             self._excluded_masks = {int(k): v for k, v in exclusion["masks"].items()}
-        self.mix_rate = float(os.getenv("DRIVE_HARD_FRACTION", "0")) if exclusion_file else 0.0
+        self.mix_rate = float(hard_fraction)
         if not 0 <= self.mix_rate <= 1:
-            raise ValueError("DRIVE_HARD_FRACTION must be in [0, 1]")
+            raise ValueError("env.hard_fraction must be in [0, 1]")
+        if self.mix_rate and map_sampling_strategy != "uniform":
+            # The hard-map queue replaces the PLR queue, which would silently turn PLR off.
+            raise ValueError("env.hard_fraction needs map_sampling_strategy=uniform")
         self._hard_slots_by_map = None
         self.n_hard_cars = 0
-        fail_cars_path = fail_cars_path or os.environ.get("FAIL_CARS_PATH", "") or None
-        if self.mix_rate:
-            with np.load(fail_cars_path) as targets:
-                self.mix_ids = np.unique(targets["original_map_id"]).astype(np.int32)
-            if not self.mix_ids.size:
-                raise ValueError("No hard maps after exclusions")
-            self.mix_rng = np.random.default_rng(seed)
-        if self._prepared:
-            self._hard_slots_by_map = {int(k): set(v) for k,v in prepared["tracked"].items()}
-            self.n_hard_cars = prepared["tracked_agents"]
-        elif fail_cars_path and os.path.isfile(fail_cars_path):
+        if not self._filtered:
+            fail_cars_path = find_fail_cars(num_maps, fail_cars_path)
+        if self._filtered:
+            self._hard_slots_by_map = {int(k): set(v) for k,v in filtered["tracked"].items()}
+            self.n_hard_cars = filtered["tracked_agents"]
+        elif fail_cars_path:
             data = np.load(fail_cars_path)
             slots = {}
             # The original pool has no replicated local IDs.
-            ids = (data["original_map_id"][:, None] if os.getenv("DRIVE_METRICS_ONLY") == "1"
+            ids = (data["original_map_id"][:, None] if self.hard_metrics_only
                    else data["local_copies"])
             for copies, slot in zip(ids, data["car_slot"]):
                 for mid in copies:
@@ -203,6 +212,15 @@ class Drive(pufferlib.PufferEnv):
             self._hard_slots_by_map = slots
             self.n_hard_cars = int(len(data["car_slot"]))
             print(f"fail cars mask on  n={self.n_hard_cars} path={fail_cars_path}", flush=True)
+        if self.mix_rate:
+            if self._hard_slots_by_map is None:
+                raise ValueError("env.hard_fraction needs env.fail_cars_path")
+            self.mix_ids = np.array(sorted(self._hard_slots_by_map), dtype=np.int32)
+            if not self.mix_ids.size:
+                raise ValueError("env.hard_fraction is set but no hard cars are listed for these maps")
+            if self.mix_ids[0] < 0 or self.mix_ids[-1] >= num_maps:
+                raise ValueError(f"The hard-car list has maps outside the first {num_maps}")
+            self.mix_rng = np.random.default_rng(seed)
 
         # Which map gets loaded next: "uniform" leaves it to C's rand() (unchanged
         # default behavior); "prioritized" hands C a PLR-ordered candidate queue
@@ -214,12 +232,11 @@ class Drive(pufferlib.PufferEnv):
             "max_mc",
             "learnability",
             "learnability_hard",
-            "localized_coll",
             "racgen",
         ):
             raise ValueError(
                 "map_score must be 'return', 'max_mc', 'learnability', "
-                "'learnability_hard', 'localized_coll', or 'racgen'. "
+                "'learnability_hard', or 'racgen'. "
                 f"Got: {map_score!r}"
             )
         self.plr_temperature, self.plr_staleness_coef = plr_hypers_for_score(
@@ -260,40 +277,19 @@ class Drive(pufferlib.PufferEnv):
                 self._plr_rewards = []
                 self._plr_values = []
                 self._plr_dones = []
-            elif self.map_score in ("learnability", "learnability_hard", "localized_coll"):
+            elif self.map_score in ("learnability", "learnability_hard"):
                 self._plr_successes = []
                 self._plr_dones = []
                 self._plr_unsafe = []
             elif self.map_score == "racgen":
                 self._plr_rewards = []
                 self._plr_dones = []
-        self.track_car_outcomes = bool(track_car_outcomes)
-        if self.track_car_outcomes and self.fail_tracker is None:
-            self.fail_tracker = FailTracker(num_maps, max_controlled_agents)
-            self._plr_rewards = []
-            self._plr_dones = []
-        resume_plr = os.environ.get("PUFFER_RESUME_PLR", "")
         if resume_plr and self.level_sampler is not None:
-            _load_resume_plr(self, resume_plr, os.environ.get("PUFFER_RESUME_WORKERS", "1"))
+            _load_resume_plr(self, resume_plr, resume_workers)
         self._train_progress = buf.get("train_progress") if isinstance(buf, dict) else None
         self.reward_vehicle_collision = reward_vehicle_collision
         self.reward_offroad_collision = reward_offroad_collision
         self.reward_goal = reward_goal
-        self.reward_goal_progress = float(reward_goal_progress)
-        self.reward_goal_progress_hard_only = bool(reward_goal_progress_hard_only)
-        self.reward_goal_progress_gate_collision = bool(reward_goal_progress_gate_collision)
-        # When hard-only: keep coef here, pass 0 into C, add progress in Python for hard slots.
-        self._goal_progress_coef = float(reward_goal_progress)
-        self._c_reward_goal_progress = (
-            0.0 if self.reward_goal_progress_hard_only else self.reward_goal_progress
-        )
-        self._prev_goal_dist = None
-        if self.reward_goal_progress_hard_only and self._goal_progress_coef != 0.0:
-            print(
-                f"goal progress hard-only on  coef={self._goal_progress_coef}"
-                f" gate_coll={int(self.reward_goal_progress_gate_collision)}",
-                flush=True,
-            )
         self.goal_radius = goal_radius
         self.goal_speed = goal_speed
         self.goal_behavior = goal_behavior
@@ -340,7 +336,6 @@ class Drive(pufferlib.PufferEnv):
         if not -1 <= early_collision_end <= 90:
             raise ValueError("early_collision_end must be -1 (disabled) or 0..90")
         self.early_steps = int(early_collision_end) + 1
-        self.reward_route_progress = float(reward_route_progress)
         self.init_mode_str = init_mode
         self.control_mode_str = control_mode
         self.sdc_controller_str = sdc_controller
@@ -439,14 +434,15 @@ class Drive(pufferlib.PufferEnv):
             )
 
         # Iterate through all maps to count total agents that can be initialized for each map
-        self._map_load_idx = 0
-        self.map_load_log = []
         map_id_queue = self._build_map_id_queue(num_agents)
         agent_offsets, map_ids, num_envs = binding.shared(
             seed=seed,
             map_dir=map_dir,
             map_id_queue=map_id_queue,
-            excluded_masks=self._excluded_masks, check_reachability=bool(os.getenv("DRIVE_EXCLUSIONS")),
+            map_id_queue_only=self.map_id_queue_only,
+            excluded_masks=self._excluded_masks, check_reachability=self.check_reachability,
+            replay_rate=self.replay_rate,
+            replay_seed=seed,
             early_steps=self.early_steps,
             num_agents=num_agents,
             num_maps=num_maps,
@@ -485,7 +481,6 @@ class Drive(pufferlib.PufferEnv):
                 reward_vehicle_collision=reward_vehicle_collision,
                 reward_offroad_collision=reward_offroad_collision,
                 reward_goal=reward_goal,
-                reward_goal_progress=self._c_reward_goal_progress,
                 obs_partner_noise_pos=self.obs_partner_noise_pos,
                 obs_partner_noise_speed=self.obs_partner_noise_speed,
                 goal_radius=goal_radius,
@@ -499,10 +494,11 @@ class Drive(pufferlib.PufferEnv):
                 termination_mode=(int(self.termination_mode) if self.termination_mode is not None else 0),
                 map_id=map_ids[i],
                 max_agents=nxt - cur,
+                replay_rate=self.replay_rate,
+                replay_seed=seed,
                 early_steps=self.early_steps,
-                reward_route_progress=self.reward_route_progress,
                 original_slots=self.original_slots[-1],
-                excluded_masks=self._excluded_masks, check_reachability=bool(os.getenv("DRIVE_EXCLUSIONS")),
+                excluded_masks=self._excluded_masks, check_reachability=self.check_reachability,
                 failed_slots=(self._hard_slots_by_map or {}).get(int(map_ids[i]), set()),
                 ini_file=self.ini_file_path,
                 init_steps=init_steps,
@@ -519,9 +515,6 @@ class Drive(pufferlib.PufferEnv):
                 fix_reward=self.fix_rewards,
                 async_resets=self.async_resets,
                 dynamics_model=self._dynamics_model_flag,
-                her_ego_xy=self.her_ego_xy[cur:nxt],
-                her_ego_heading=self.her_ego_heading[cur:nxt],
-                her_goal_xy=self.her_goal_xy[cur:nxt],
             )
             self.env_ids.append(env_id)
 
@@ -546,22 +539,12 @@ class Drive(pufferlib.PufferEnv):
         self._refresh_hard_agent_mask()
 
     def _refresh_hard_agent_mask(self):
-        """Mark agents that match fail_cars.npz (map pool id, controlled slot)."""
+        """Mark agents that match the hard-car list (map pool id, controlled slot)."""
         hard = getattr(self, "hard_agents", None)
         if hard is None:
             return
-        keys = getattr(self, "drive_keys", None)
-        if keys is not None:
-            keys.fill(0)
-            for i, mid in enumerate(self.map_ids):
-                tracked = (self._hard_slots_by_map or {}).get(int(mid), ())
-                start, end = self.agent_offsets[i:i+2]
-                keys[start:end] = [
-                    (1 + (int(mid) << 32) + int(slot)) * (-1 if slot in tracked else 1)
-                    for slot in self.original_slots[i]
-                ]
         hard[:] = 0
-        if self._prepared or os.getenv("DRIVE_METRICS_ONLY") == "1":
+        if self._filtered or self.hard_metrics_only:
             return
         slots_by_map = self._hard_slots_by_map
         if not slots_by_map:
@@ -618,7 +601,6 @@ class Drive(pufferlib.PufferEnv):
 
     def _report_map_scores_to_sampler(self):
         if self.level_sampler is None:
-            self._track_car_outcomes()
             return {}
         self.recv_train_progress()
         logs = self.get_env_logs()
@@ -657,37 +639,21 @@ class Drive(pufferlib.PufferEnv):
                 sl = slice(int(self.agent_offsets[env_idx]), int(self.agent_offsets[env_idx + 1]))
                 if sl.start == sl.stop:
                     continue
-                copies.setdefault(map_id, []).append(sl)
+                copies.setdefault(map_id, []).append((sl, self.original_slots[env_idx]))
             elif log:
                 plain_returns.setdefault(map_id, []).append(float(log["episode_return"]))
         # Copies of one map are pooled per vehicle, then reduced once.
         for map_id, slices in copies.items():
-            if learn_ready and self.map_score == "localized_coll":
-                if self.fail_tracker is None:
-                    continue
-                repeats = [
-                    {
-                        "successes": successes[:, sl],
-                        "dones": dones[:, sl],
-                        "unsafe": None if unsafe is None else unsafe[:, sl],
-                    }
-                    for sl in slices
-                ]
-                self.fail_tracker.update_repeats(map_id, repeats)
-                score = localized_collision_score(
-                    self.fail_tracker.fail_ema[map_id],
-                    self.fail_tracker.coll_ema[map_id],
-                    self.fail_tracker.outcome_n[map_id],
-                )
-                self.level_sampler.update(map_id, score)
-                score = float(self.level_sampler.scores[map_id])
-            elif racgen_ready:
-                repeats = [(rewards[:, sl], dones[:, sl]) for sl in slices]
+            if racgen_ready:
+                repeats = [(rewards[:, sl], dones[:, sl]) for sl, _ in slices]
                 score = self.level_sampler.score_repeats(map_id, self.map_score, repeats)
                 if self.fail_tracker is not None:
                     self.fail_tracker.update_repeats(
                         map_id,
-                        [{"rewards": item[0], "dones": item[1]} for item in repeats],
+                        [
+                            {"rewards": item[0], "dones": item[1], "slots": slots}
+                            for item, (_, slots) in zip(repeats, slices)
+                        ],
                     )
             elif learn_ready:
                 repeats = [
@@ -696,28 +662,28 @@ class Drive(pufferlib.PufferEnv):
                         dones[:, sl],
                         None if unsafe is None else unsafe[:, sl],
                     )
-                    for sl in slices
+                    for sl, _ in slices
                 ]
                 score = self.level_sampler.score_repeats(map_id, self.map_score, repeats)
                 if self.fail_tracker is not None:
                     self.fail_tracker.update_repeats(
                         map_id,
                         [
-                            {"successes": item[0], "dones": item[1], "unsafe": item[2]}
-                            for item in repeats
+                            {"successes": item[0], "dones": item[1], "unsafe": item[2], "slots": slots}
+                            for item, (_, slots) in zip(repeats, slices)
                         ],
                     )
             else:
                 repeats = [
-                    (rewards[:, sl], values[:, sl], dones[:, sl]) for sl in slices
+                    (rewards[:, sl], values[:, sl], dones[:, sl]) for sl, _ in slices
                 ]
                 score = self.level_sampler.score_repeats(map_id, self.map_score, repeats)
                 if self.fail_tracker is not None:
                     self.fail_tracker.update_repeats(
                         map_id,
                         [
-                            {"rewards": item[0], "dones": item[2]}
-                            for item in repeats
+                            {"rewards": item[0], "dones": item[2], "slots": slots}
+                            for item, (_, slots) in zip(repeats, slices)
                         ],
                     )
             map_ids.append(map_id)
@@ -743,40 +709,13 @@ class Drive(pufferlib.PufferEnv):
             return
         self._pending_values = np.asarray(values, dtype=np.float32).reshape(-1)
 
-    def _track_car_outcomes(self):
-        """Blend per-car fail, collision, and hit counts. Sampling stays uniform."""
-        if not self.track_car_outcomes or self.fail_tracker is None:
-            return
-        if self._plr_rewards is None or len(self._plr_rewards) == 0:
-            return
-        rewards = np.stack(self._plr_rewards)
-        dones = np.stack(self._plr_dones)
-        copies = {}
-        for env_idx, map_id in enumerate(self.map_ids):
-            sl = slice(int(self.agent_offsets[env_idx]), int(self.agent_offsets[env_idx + 1]))
-            if sl.start == sl.stop:
-                continue
-            copies.setdefault(int(map_id), []).append(sl)
-        for map_id, slices in copies.items():
-            self.fail_tracker.update_repeats(
-                map_id,
-                [{"rewards": rewards[:, sl], "dones": dones[:, sl]} for sl in slices],
-            )
-        self._plr_rewards.clear()
-        self._plr_dones.clear()
-
     def _record_plr_step(self):
         if self.level_sampler is None:
-            if self.track_car_outcomes and self._plr_rewards is not None:
-                dones = np.logical_or(self.terminals, self.truncations)
-                self._plr_rewards.append(np.asarray(self.rewards, dtype=np.float32).copy())
-                self._plr_dones.append(dones.copy())
             return
         if self.map_score not in (
             "max_mc",
             "learnability",
             "learnability_hard",
-            "localized_coll",
             "racgen",
         ):
             return
@@ -785,13 +724,11 @@ class Drive(pufferlib.PufferEnv):
             self._plr_rewards.append(np.asarray(self.rewards, dtype=np.float32).copy())
             self._plr_dones.append(dones.copy())
             return
-        if self.map_score in ("learnability", "learnability_hard", "localized_coll"):
+        if self.map_score in ("learnability", "learnability_hard"):
             rewards = np.asarray(self.rewards)
-            # Dense route deltas must not count as goal or collision events.
-            threshold = abs(self.reward_route_progress)
-            self._plr_successes.append((rewards > threshold).astype(np.float32).copy())
+            self._plr_successes.append((rewards > 0).astype(np.float32).copy())
             self._plr_dones.append(dones.copy())
-            self._plr_unsafe.append((rewards < -threshold).astype(np.float32).copy())
+            self._plr_unsafe.append((rewards < 0).astype(np.float32).copy())
             return
         if self._plr_value_buf is not None:
             values = np.asarray(self._plr_value_buf, dtype=np.float32).reshape(-1)
@@ -818,7 +755,10 @@ class Drive(pufferlib.PufferEnv):
         agent_offsets, map_ids, num_envs = binding.shared(
             seed=resample_seed,
             map_id_queue=map_id_queue,
-            excluded_masks=self._excluded_masks, check_reachability=bool(os.getenv("DRIVE_EXCLUSIONS")),
+            map_id_queue_only=self.map_id_queue_only,
+            excluded_masks=self._excluded_masks, check_reachability=self.check_reachability,
+            replay_rate=self.replay_rate,
+            replay_seed=resample_seed,
             early_steps=self.early_steps,
             num_agents=self.num_agents,
             num_maps=self.num_maps,
@@ -856,7 +796,6 @@ class Drive(pufferlib.PufferEnv):
                 reward_vehicle_collision=self.reward_vehicle_collision,
                 reward_offroad_collision=self.reward_offroad_collision,
                 reward_goal=self.reward_goal,
-                reward_goal_progress=self._c_reward_goal_progress,
                 goal_radius=self.goal_radius,
                 goal_behavior=self.goal_behavior,
                 goal_target_distance=self.goal_target_distance,
@@ -867,10 +806,11 @@ class Drive(pufferlib.PufferEnv):
                 episode_length=(int(self.episode_length) if self.episode_length is not None else None),
                 map_id=map_ids[i],
                 max_agents=nxt - cur,
+                replay_rate=self.replay_rate,
+                replay_seed=resample_seed,
                 early_steps=self.early_steps,
-                reward_route_progress=self.reward_route_progress,
                 original_slots=self.original_slots[-1],
-                excluded_masks=self._excluded_masks, check_reachability=bool(os.getenv("DRIVE_EXCLUSIONS")),
+                excluded_masks=self._excluded_masks, check_reachability=self.check_reachability,
                 failed_slots=(self._hard_slots_by_map or {}).get(int(map_ids[i]), set()),
                 ini_file=self.ini_file_path,
                 init_steps=self.init_steps,
@@ -890,64 +830,21 @@ class Drive(pufferlib.PufferEnv):
                 obs_partner_noise_pos=self.obs_partner_noise_pos,
                 obs_partner_noise_speed=self.obs_partner_noise_speed,
                 async_resets=int(self.async_resets),
-                her_ego_xy=self.her_ego_xy[cur:nxt],
-                her_ego_heading=self.her_ego_heading[cur:nxt],
-                her_goal_xy=self.her_goal_xy[cur:nxt],
             )
             self.env_ids.append(env_id)
         self.c_envs = binding.vectorize(*self.env_ids)
         self._resample_count += 1
         self._refresh_hard_agent_mask()
-        self._prev_goal_dist = None
 
         binding.vec_reset(self.c_envs, resample_seed)
         self.truncations[:] = 1
         self.terminals[:] = 1
-
-    def _maybe_add_hard_goal_progress(self):
-        """Dense goal-progress for fail_cars slots only (C progress disabled)."""
-        if not self.reward_goal_progress_hard_only:
-            return
-        coef = self._goal_progress_coef
-        if coef == 0.0:
-            return
-        hard = getattr(self, "hard_agents", None)
-        if hard is None or self._hard_slots_by_map is None:
-            return
-        ego = np.asarray(self.her_ego_xy, dtype=np.float64).reshape(-1, 2)
-        goal = np.asarray(self.her_goal_xy, dtype=np.float64).reshape(-1, 2)
-        dist = np.sqrt(np.sum((ego - goal) ** 2, axis=1)).astype(np.float32)
-        n = dist.shape[0]
-        if self._prev_goal_dist is None or self._prev_goal_dist.shape[0] != n:
-            self._prev_goal_dist = dist.copy()
-            return
-        prev = self._prev_goal_dist
-        valid = np.isfinite(prev)
-        delta = prev - dist
-        lim = abs(coef) * 5.0
-        r = np.clip(delta * coef, -lim, lim).astype(np.float32)
-        mask = (np.asarray(hard).ravel() > 0.5) & valid
-        if self.reward_goal_progress_gate_collision:
-            # obs[9] = vehicle collision_state this step (drive.h)
-            obs = np.asarray(self.observations)
-            ego = obs.reshape(n, -1)[:, 9]
-            mask = mask & (ego < 0.5)
-        if mask.any():
-            self.rewards.ravel()[mask] += r[mask]
-        done = (np.asarray(self.terminals).ravel() > 0.5) | (
-            np.asarray(self.truncations).ravel() > 0.5
-        )
-        self._prev_goal_dist = dist
-        if done.any():
-            self._prev_goal_dist = self._prev_goal_dist.copy()
-            self._prev_goal_dist[done] = np.nan
 
     def step(self, actions, per_env_logs=False):
         self.terminals[:] = 0
         self.truncations[:] = 0
         self.actions[:] = actions
         binding.vec_step(self.c_envs)
-        self._maybe_add_hard_goal_progress()
         self._record_plr_step()
 
         self.tick += 1
@@ -977,24 +874,7 @@ class Drive(pufferlib.PufferEnv):
     def _plr_worker_snapshot(self):
         """Full sampler state for the trainer to merge across Multiprocessing workers."""
         sampler = getattr(self, "level_sampler", None)
-        tracker = getattr(self, "fail_tracker", None)
-        if sampler is None:
-            if not getattr(self, "track_car_outcomes", False) or tracker is None:
-                return None
-            if not np.any(tracker.outcome_n > 0):
-                return None
-            visits = tracker.outcome_n.sum(axis=1).astype(np.int64)
-            return {
-                "_plr_worker": int(os.getpid()),
-                "_plr_scores": np.zeros(self.num_maps, dtype=np.float64),
-                "_plr_seen": visits > 0,
-                "_plr_visits": visits,
-                "_plr_fail_ema": np.asarray(tracker.fail_ema, dtype=np.float32).copy(),
-                "_plr_coll_ema": np.asarray(tracker.coll_ema, dtype=np.float32).copy(),
-                "_plr_hit_ema": np.asarray(tracker.hit_ema, dtype=np.float32).copy(),
-                "_plr_outcome_n": np.asarray(tracker.outcome_n, dtype=np.float32).copy(),
-            }
-        if not sampler.seen.any():
+        if sampler is None or not sampler.seen.any():
             return None
         snapshot = {
             "_plr_worker": int(os.getpid()),
@@ -1011,8 +891,6 @@ class Drive(pufferlib.PufferEnv):
         tracker = getattr(self, "fail_tracker", None)
         if tracker is not None:
             snapshot["_plr_fail_ema"] = np.asarray(tracker.fail_ema, dtype=np.float32).copy()
-            snapshot["_plr_coll_ema"] = np.asarray(tracker.coll_ema, dtype=np.float32).copy()
-            snapshot["_plr_hit_ema"] = np.asarray(tracker.hit_ema, dtype=np.float32).copy()
             snapshot["_plr_outcome_n"] = np.asarray(tracker.outcome_n, dtype=np.float32).copy()
         return snapshot
 
@@ -1610,7 +1488,7 @@ def _collect_stats_single_map(args):
         with open(map_path, "r") as f:
             map_data = json.load(f)
         for obj in map_data.get("objects", []):
-            _, _, dx, dy, dyaw = infer_human_actions(obj, trajectory_length)
+            _, _, dx, dy, dyaw = infer_human_actions(obj)
             dx_vals.extend([v for v in dx if v != 0.0])
             dy_vals.extend([v for v in dy if v != 0.0])
             dyaw_vals.extend([v for v in dyaw if v != 0.0])
@@ -1884,14 +1762,14 @@ if __name__ == "__main__":
     parser.add_argument("--dt", type=float, default=0.1)
     parser.add_argument("--dynamics-model", choices=["delta_local", "classic", "jerk"], default="delta_local")
     cli = parser.parse_args()
-    from pufferlib.ocean.drive.dataset_prepare import prepare
+    from pufferlib.ocean.drive.dataset_filtering import filtering
 
     if cli.max_maps is not None and cli.max_maps < 1:
         parser.error("--max-maps must be positive")
     if cli.binary_dir:
         if cli.data_root or cli.data_folder or cli.convert_only:
             parser.error("--binary-dir accepts existing maps only")
-        prepare(cli.binary_dir, cli.clean_dir or cli.binary_dir / "clean", cli, cli.max_maps)
+        filtering(cli.binary_dir, cli.clean_dir or cli.binary_dir / "clean", cli, cli.max_maps)
     else:
         folders = (sorted(p for p in Path(cli.data_root).iterdir() if p.is_dir())
                    if cli.data_root else [Path(cli.data_folder or "data/processed/training")])
@@ -1907,4 +1785,4 @@ if __name__ == "__main__":
                                      str(raw), require_complete=not cli.convert_only,
                                      trajectory_length=cli.trajectory_length)
             if not cli.convert_only:
-                prepare(raw, dest, cli, count)
+                filtering(raw, dest, cli, count)
