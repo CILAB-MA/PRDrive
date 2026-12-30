@@ -14,13 +14,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "analysis"))
 
 from plot_plr_analyze import (
     CATEGORIES,
-    FAIL_COLLISION_EMA,
     FAIL_STRUCTURAL_TOP1,
     MIN_OUTCOME_EPISODES,
     _hardk_ids,
     classify_structure,
     fail_top1_share,
-    fail_worst_stat,
 )
 
 EXP_ROOT = "/data/prdrive/experiments"
@@ -49,13 +47,12 @@ def buffer_row(path, k=200):
         scores = np.asarray(data["scores"], dtype=np.float64)
         seen = np.asarray(data["seen"], dtype=bool)
         fail = np.asarray(data["fail_ema"], dtype=np.float64)
-        coll = np.asarray(data["coll_ema"], dtype=np.float64)
         n = np.asarray(data["outcome_n"], dtype=np.float64)
     hard_ids = _hardk_ids(scores, seen, k=k)
     all_ids = np.flatnonzero(seen)
     hard_counts = {cat: 0 for cat, _, _ in CATEGORIES}
     all_counts = {cat: 0 for cat, _, _ in CATEGORIES}
-    structural = crash = cars = 0
+    structural = cars = 0
     for idx in hard_ids:
         valid = n[idx] >= float(MIN_OUTCOME_EPISODES)
         if not valid.any():
@@ -67,9 +64,6 @@ def buffer_row(path, k=200):
             top1 = fail_top1_share(fail[idx], n[idx])
             if top1 is not None and top1 >= FAIL_STRUCTURAL_TOP1:
                 structural += 1
-            worst = fail_worst_stat(fail[idx], coll[idx], n[idx])
-            if worst is not None and worst >= FAIL_COLLISION_EMA:
-                crash += 1
     for idx in all_ids:
         all_counts[classify_structure({}, fail_ema=fail[idx], outcome_n=n[idx])] += 1
     hard_n = float(sum(hard_counts.values())) or 1.0
@@ -84,7 +78,6 @@ def buffer_row(path, k=200):
         "hardk_gs": hard_counts["globally_suboptimal"] / hard_n,
         "hardk_many_fail": hard_counts["many_fail"] / hard_n,
         "hardk_lf_structural": structural / hard_n,
-        "hardk_lf_crash": crash / hard_n,
         "hardk_cars": float(cars),
         "all_solved": all_counts["solved"] / all_n,
         "all_lf": all_counts["localized_failure"] / all_n,
@@ -124,7 +117,6 @@ def seed_summary(df, method):
             "hardk_gs",
             "hardk_many_fail",
             "hardk_lf_structural",
-            "hardk_lf_crash",
             "hardk_cars",
             "all_solved",
             "all_lf",
